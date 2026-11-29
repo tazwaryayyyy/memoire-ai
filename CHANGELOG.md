@@ -5,10 +5,9 @@ All notable changes to Memoire will be documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/).
 
-> **Release status:** `0.1.0` (alpha) was published to PyPI (`memoire-engine`, `memoire-mcp`),
-> crates.io (`memoire-engine`) and the Official MCP Registry, with GitHub Release `v0.1.0` (tag
-> `v0.1.0`, commit `e69154d`). `0.1.1` is the version in this tree; whether it has been published
-> is recorded in `docs/RELEASE.md` (Published Releases), not here. The `[0.1.1]` section below
+> **Release status:** `0.1.1` (alpha) was published on 2026-11-29 to PyPI (`memoire-engine`,
+> `memoire-mcp`), crates.io (`memoire-engine`), and the Official MCP Registry, with GitHub
+> Release `v0.1.1` (tag `v0.1.1`, commit `473437c`). The `[0.1.1]` section below
 > holds the entries that landed after the `v0.1.0` tag (see README Known Limitation 5 for how the
 > published `0.1.0` artifacts differ from each other). The `0.2.0` / `0.3.0` entries and the
 > `0.1.0 — 2024-01-XX` entry at the bottom record pre-publication development milestones that were

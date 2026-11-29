@@ -2,9 +2,9 @@
 
 Memoire is a pre-release (`0.1.1`, alpha), local-first library and tool set. This
 document states what its security boundaries are, and just as importantly what they are
-not. It was written from reading the code at commit `fe10f11` on `fix/p0-stabilization`.
-The project has **not** had an external security audit or penetration test, and
-`cargo audit` / dependency review has not been part of this document's verification.
+not. It was written from reading the code at commit `473437c` on `main` (`v0.1.1`).
+The project has **not** had an external security audit or penetration test; a full
+`cargo audit` was not part of this document's verification.
 
 ## Supported Versions
 
@@ -158,6 +158,10 @@ in-range trust. Use opt-in only for snapshots you exported yourself.
   `mcp[cli]>=1.30.0,<2`, and their other dependencies resolve at install time. Dependency
   advisories that affect a published artifact can only be addressed by publishing a new
   version.
+- November 2026 dependency remediation updated `mcp[cli]>=1.30.0,<2` and
+  `mcp-server/uv.lock`, patched TLS/crypto dependencies in `Cargo.lock`, and audited
+  `pyo3 0.21.2` source, confirming the three RustSec/GHSA advisories are unreachable in
+  Memoire.
 
 ## Hardening Checklist for Users
 
