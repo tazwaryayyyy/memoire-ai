@@ -1,3 +1,4 @@
+import argparse
 import functools
 import json
 import logging
@@ -5,10 +6,11 @@ import math
 import os
 import sys
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
 from urllib.parse import unquote, urlparse
 
 from mcp.server.fastmcp import Context, FastMCP
@@ -296,6 +298,20 @@ def startup_health_check() -> Dict[str, Any]:
     return ok_response(status="ready")
 
 
+def model_loaded_in_process() -> bool:
+    """True once this process has built at least one native Memoire handle.
+
+    Handles are cached only after `Memoire(...)` returned, and constructing one loads the
+    embedding model, so a non-empty cache means the model is loaded in this process.
+    `memoire-mcp --warmup` runs in a different process and never touches this cache.
+
+    Deliberately lock-free: `get_memoire` holds `_instance_lock` for the whole (possibly
+    tens of seconds long) first construction, and a health check must not wait for it.
+    Reading the length of a dict is safe without the lock.
+    """
+    return len(_memoire_instances) > 0
+
+
 def _file_uri_to_path(uri: Any) -> Optional[str]:
     """Convert a file:// URI to a local path; None for anything else."""
     if not isinstance(uri, str):
@@ -442,6 +458,24 @@ def memoire_remember(content: str, ctx: Context, namespace: str = "default") -> 
         return error_response("remember_failed", str(e))
 
 
+_EMPTY_RECALL_HINT = (
+    "No memories were returned for this namespace/database. Check the database path "
+    "(memoire_status) and namespace, or store a memory first")
+
+
+def empty_recall_hint(include_shadow: bool) -> str:
+    """Hint attached to a recall that returned nothing (and only to such a recall).
+
+    The default recall has no relevance cutoff, so an empty result is never a sign that the
+    query was too vague. The clause about omitted rows is dropped for the operator view
+    (`include_shadow=True`), where hidden rows are not omitted.
+    """
+    if include_shadow:
+        return _EMPTY_RECALL_HINT + "."
+    return (_EMPTY_RECALL_HINT +
+            "; hidden or policy-filtered memories are omitted by the recall policy.")
+
+
 @mcp.tool()
 def memoire_recall(query: str, ctx: Context, top_k: int = 5, include_shadow: bool = False, namespace: str = "default") -> dict:
     """
@@ -462,7 +496,7 @@ def memoire_recall(query: str, ctx: Context, top_k: int = 5, include_shadow: boo
     try:
         results = run_memoire(ctx, lambda memoire: memoire.recall(
             query, top_k=top_k, include_hidden=include_shadow), namespace=namespace)
-        return ok_response(memories=[
+        memories = [
             {
                 "id": r.id,
                 "content": r.content,
@@ -475,7 +509,11 @@ def memoire_recall(query: str, ctx: Context, top_k: int = 5, include_shadow: boo
                 "status": _status_message(r),
             }
             for r in results
-        ])
+        ]
+        if not memories:
+            return ok_response(
+                memories=memories, hint=empty_recall_hint(include_shadow))
+        return ok_response(memories=memories)
     except Exception as e:
         logger.exception("event=memoire_recall_failed")
         return error_response("recall_failed", str(e))
@@ -740,9 +778,17 @@ def memoire_status(ctx: Context, namespace: str = "default") -> dict:
 @mcp.tool()
 def memoire_health() -> dict:
     """
-    Verify that the MCP server can import the native Memoire extension.
+    Verify that the MCP server can import the native Memoire extension, and report
+    whether this server process has loaded the embedding model yet
+    (`model_loaded_in_process`). Never opens a database, loads the model or downloads it.
     """
-    return startup_health_check()
+    response = startup_health_check()
+    if response["ok"]:
+        response["native_extension_available"] = True
+        response["model_loaded_in_process"] = model_loaded_in_process()
+    else:
+        response["error"]["details"]["native_extension_available"] = False
+    return response
 
 
 @mcp.tool()
@@ -854,7 +900,95 @@ def memoire_import(snapshot: dict, ctx: Context, namespace: str = "default") -> 
         return error_response("import_failed", str(e))
 
 
-def main():
+_WARMUP_NAMESPACE = "__warmup__"
+_WARMUP_TEXT = "Memoire warmup inference probe."
+_WARMUP_QUERY = "warmup inference probe"
+
+
+def describe_model_cache(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Where the embedding model cache will be, for the `--warmup` notice only.
+
+    Mirrors the rule of the pinned fastembed 5.13.2 (`common.rs`: `get_cache_dir` and
+    `pull_from_hf`): `HF_HOME` wins, then `FASTEMBED_CACHE_DIR`, then `./.fastembed_cache`
+    relative to the process working directory. A variable that is set but empty still counts
+    as set, exactly as in the Rust `env::var` check. This is informational: it never changes
+    where fastembed looks, and it must be re-checked whenever the engine's fastembed pin moves.
+    """
+    env = os.environ if env is None else env
+    if "HF_HOME" in env:
+        return {"source": "HF_HOME", "path": os.path.abspath(env["HF_HOME"])}
+    if "FASTEMBED_CACHE_DIR" in env:
+        return {"source": "FASTEMBED_CACHE_DIR",
+                "path": os.path.abspath(env["FASTEMBED_CACHE_DIR"])}
+    return {"source": "default", "path": os.path.abspath(".fastembed_cache")}
+
+
+def _warmup_notice(say: Callable[[str], None]) -> None:
+    cache = describe_model_cache()
+    say(f"memoire-mcp --warmup: model cache is {cache['path']} (from {cache['source']}).")
+    if cache["source"] == "default":
+        say("WARNING: neither HF_HOME nor FASTEMBED_CACHE_DIR is set, so the cache is "
+            "./.fastembed_cache relative to the current directory. A server that an MCP "
+            "client starts in another directory will not find it. Set an absolute, "
+            "user-owned FASTEMBED_CACHE_DIR here and in the client's server config.")
+    elif cache["source"] == "HF_HOME" and "FASTEMBED_CACHE_DIR" in os.environ:
+        say("Note: HF_HOME takes precedence over FASTEMBED_CACHE_DIR.")
+
+
+def run_warmup() -> int:
+    """Download the model if needed and prove inference works. Returns a process exit code.
+
+    Runs in its own process with a throwaway in-memory store: it opens no database file and
+    does not touch the server's handle cache. Everything it prints goes to stderr.
+    """
+    def say(message: str) -> None:
+        print(message, file=sys.stderr, flush=True)
+
+    health = startup_health_check()
+    if not health["ok"]:
+        say("memoire-mcp --warmup failed: " + health["error"]["message"])
+        return 1
+
+    _warmup_notice(say)
+    say("Loading the embedding model; the first run downloads about 87 MiB.")
+    started = time.monotonic()
+    try:
+        with Memoire(":memory:", _WARMUP_NAMESPACE) as probe:
+            # Constructing the handle already loads the model, but it swallows a failure of
+            # its own prototype embedding. A real remember + recall cannot.
+            stored = probe.remember(_WARMUP_TEXT)
+            if stored < 1:
+                raise RuntimeError("the inference probe stored no chunk")
+            probe.recall(_WARMUP_QUERY, top_k=1)
+    except Exception as exc:
+        logger.exception("event=warmup_failed")
+        say(f"memoire-mcp --warmup failed: {exc}")
+        return 1
+
+    say(f"Warmup OK in {time.monotonic() - started:.1f}s: model cached and inference "
+        "verified in this process. The MCP server still loads its own ONNX session from "
+        "the cache at its first tool call.")
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="memoire-mcp",
+        description="Memoire MCP server. With no arguments it serves MCP over stdio.",
+    )
+    parser.add_argument(
+        "--warmup",
+        action="store_true",
+        help="download the embedding model if it is not cached, verify that inference "
+             "works, then exit (0 on success). Does not start the server.",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    args = build_arg_parser().parse_args(argv)
+    if args.warmup:
+        raise SystemExit(run_warmup())
     try:
         trial_cap_from_env()
     except ValueError as exc:

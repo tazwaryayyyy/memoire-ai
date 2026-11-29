@@ -292,6 +292,33 @@ jobs:
           python -m pip install "mcp[cli]>=1.30.0,<2"
           python -m pip install --no-deps ./mcp-server
 
+      - name: Cache fastembed model
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.FASTEMBED_CACHE_DIR }}
+          key: fastembed-all-minilm-l6-v2-${{ runner.os }}-v1
+
+      # Real inference through the installed console script: downloads the model on a cache miss
+      # (retried like scripts/smoke_installed.py), then proves a remember + recall works.
+      # stdout must stay empty: everything --warmup prints belongs on stderr.
+      - name: memoire-mcp --warmup (real inference)
+        run: |
+          . /tmp/memoire-smoke/bin/activate
+          ok=0
+          for attempt in 1 2 3; do
+            if memoire-mcp --warmup > warmup.stdout 2> warmup.stderr; then ok=1; break; fi
+            echo "warmup attempt $attempt failed:"
+            cat warmup.stderr
+            sleep 10
+          done
+          cat warmup.stderr
+          test "$ok" = 1
+          if [ -s warmup.stdout ]; then
+            echo "::error::memoire-mcp --warmup wrote to stdout"
+            cat warmup.stdout
+            exit 1
+          fi
+
       - name: Verify native discovery, package names and MCP health
         run: |
           . /tmp/memoire-smoke/bin/activate
