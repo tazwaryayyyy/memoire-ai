@@ -23,6 +23,22 @@ for the C FFI and attached to GitHub Releases separately.
 
 ## Published Releases
 
+`0.1.1`: tag `v0.1.1` (commit `473437c`), published `2026-11-29` from
+`https://github.com/tazwaryayyyy/memoire-ai`.
+
+- PyPI `memoire-engine` `0.1.1`: three `cp310-abi3` wheels (`manylinux_2_28_x86_64`,
+  `macosx_11_0_arm64`, `win_amd64`) and no sdist. Bundles the full 381-crate
+  `THIRD_PARTY_NOTICES.md` inventory and links to `memoire-ai`.
+- PyPI `memoire-mcp` `0.1.1`: wheel and sdist; requires `mcp[cli]>=1.30.0,<2` and
+  `memoire-engine>=0.1.1,<0.2.0`. Verified in a clean room with
+  `uvx --refresh memoire-mcp==0.1.1 --warmup`.
+- crates.io `memoire-engine` `0.1.1` (library name `memoire`), published
+  `2026-11-29T06:40:30Z`; verified in a clean room with
+  `cargo add memoire-engine@0.1.1 && cargo check`.
+- Official MCP Registry `io.github.tazwaryayyyy/memoire-mcp` `0.1.1`: `status: active`,
+  `isLatest: true`, repository `https://github.com/tazwaryayyyy/memoire-ai`.
+- GitHub Release `v0.1.1`, published as `Latest`, with `SHA256SUMS.txt` and platform archives.
+
 `0.1.0` (alpha):
 
 - PyPI `memoire-engine` `0.1.0`: three `cp310-abi3` wheels (`manylinux_2_28_x86_64`,
