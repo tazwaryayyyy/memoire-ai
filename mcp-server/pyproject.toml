@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "memoire-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "MCP Server for the Memoire semantic memory engine"
 readme = "README.md"
 license = "MIT"
@@ -15,7 +15,7 @@ dependencies = [
     "mcp[cli]>=1.30.0,<2",
     # Python SDK (import package `memoire_engine`), published on PyPI as `memoire-engine`.
     # The unrelated PyPI project "memoire" must never be used here.
-    "memoire-engine>=0.1.0,<0.2.0",
+    "memoire-engine>=0.1.1,<0.2.0",
 ]
 
 [project.optional-dependencies]

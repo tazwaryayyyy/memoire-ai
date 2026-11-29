@@ -5,19 +5,42 @@ All notable changes to Memoire will be documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/).
 
-> **Release status:** `0.1.0` (alpha) is published: PyPI `memoire-engine` and `memoire-mcp`,
-> crates.io `memoire-engine`, the Official MCP Registry and GitHub Release `v0.1.0` (tag `v0.1.0`,
-> commit `e69154d`). `Cargo.toml`, `bindings/python/pyproject.toml` and
-> `mcp-server/pyproject.toml` are all at `0.1.0`. The `[Unreleased]` entries up to Step 9a describe
-> the tree tagged `v0.1.0`; Step 9b landed after the tag and is in the crates.io `0.1.0` crate (see
-> README Known Limitation 5 for the PyPI provenance difference). Splitting `[Unreleased]` into a
-> `[0.1.0]` section is left for the next release. The `0.2.0` / `0.3.0` entries and the
+> **Release status:** `0.1.0` (alpha) was published to PyPI (`memoire-engine`, `memoire-mcp`),
+> crates.io (`memoire-engine`) and the Official MCP Registry, with GitHub Release `v0.1.0` (tag
+> `v0.1.0`, commit `e69154d`). `0.1.1` is the version in this tree; whether it has been published
+> is recorded in `docs/RELEASE.md` (Published Releases), not here. The `[0.1.1]` section below
+> holds the entries that landed after the `v0.1.0` tag (see README Known Limitation 5 for how the
+> published `0.1.0` artifacts differ from each other). The `0.2.0` / `0.3.0` entries and the
 > `0.1.0 — 2024-01-XX` entry at the bottom record pre-publication development milestones that were
-> never published; they are unrelated to the published `0.1.0`.
+> never published; they are unrelated to the published versions.
 
 ---
 
 ## [Unreleased]
+
+## [0.1.1] — 2026-11-29
+
+> The sections below are per-change records. Remarks such as "no version number is bumped"
+> describe the change they sit in, not this release.
+
+### Release preparation (`0.1.1`)
+- Versions: `Cargo.toml`, `bindings/python/pyproject.toml`, `mcp-server/pyproject.toml`,
+  `memoire_engine.__version__` and both version fields of `mcp-server/server.json` are `0.1.1`.
+  `dashboard/package.json` (private, experimental) and `bindings/node/package.json`
+  (unmaintained) are not release artifacts and keep their own `0.1.0`.
+- **`memoire-mcp` now requires `memoire-engine>=0.1.1,<0.2.0`** (was `>=0.1.0,<0.2.0`). The server
+  omits `event_id` when the caller gives none, so most calls still work against a `0.1.0` engine,
+  but the `0.1.0` engine has no `event_id` parameter (a penalty that carries one cannot work there),
+  and the Batch 2 engine behaviour below exists only in `0.1.1`.
+- Docs: `README.md`, `bindings/python/README.md`, `mcp-server/README.md`, `docs/RELEASE.md` and
+  `SECURITY.md` name `0.1.1` as the current release and keep the `0.1.0` provenance facts;
+  README Known Limitation 7 no longer lists the one-vote-per-session gap that Batch 2 fixed;
+  the `docs/RELEASE.md` version checklist now names `server.json`, the engine pin and the
+  lockfiles.
+- Not changed: `src/`, the C ABI, the SQLite schema (`user_version` 4 comes from Batch 2),
+  the `MEMOIRE_TRIAL_CAP` default, and the frozen `eval/` files and reports. The `prereg-8d` verdict
+  (`gate_not_passed`) stands: no accuracy-improvement claim is made for `0.1.1`.
+
 ### Added / Changed (Step 10, Batch 3: cold-start UX in `memoire-mcp`)
 `memoire-mcp` only; no version number is bumped. The engine, C ABI, SQLite schema, the
 `MEMOIRE_TRIAL_CAP` default (`1`), trust/decay math and the frozen evaluation are untouched.
@@ -121,6 +144,8 @@ Behaviour changes relative to the published `0.1.0` (no version number is bumped
 - Docs: the first-use model download is about 87 MiB (a 86.2 MiB `model.onnx` plus tokenizer and
   config files), not 23 MB; removed the stale `git checkout fix/p0-stabilization` instruction and
   the "until merged" wording in `SECURITY.md`.
+
+## [0.1.0] — tag `v0.1.0`, commit `e69154d` (alpha)
 
 ### Added (Step 9a: release engineering, before the first publication)
 - **CI** (`.github/workflows/ci.yml`): runs on `fix/p0-stabilization` pushes as well as `main`; adds

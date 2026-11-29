@@ -1,6 +1,6 @@
 # Security Policy
 
-Memoire is a pre-release (`0.1.0`, alpha), local-first library and tool set. This
+Memoire is a pre-release (`0.1.1`, alpha), local-first library and tool set. This
 document states what its security boundaries are, and just as importantly what they are
 not. It was written from reading the code at commit `fe10f11` on `fix/p0-stabilization`.
 The project has **not** had an external security audit or penetration test, and
@@ -8,11 +8,11 @@ The project has **not** had an external security audit or penetration test, and
 
 ## Supported Versions
 
-`0.1.0` (alpha) is published on PyPI (`memoire-engine`, `memoire-mcp`), crates.io
-(`memoire-engine`) and the Official MCP Registry. Only the latest `0.1.x` release and the
-current tip of `main` receive fixes. Published versions are immutable and are not
-backported: a fix ships as a new version, and a fix made on `main` is not in `0.1.0` until
-such a version is released.
+`0.1.1` (alpha) is the current release on PyPI (`memoire-engine`, `memoire-mcp`), crates.io
+(`memoire-engine`) and the Official MCP Registry; `0.1.0` is superseded. Only the latest `0.1.x`
+release and the current tip of `main` receive fixes. Published versions are immutable and are
+not backported: a fix ships as a new version, and a fix made on `main` is not in a published
+release until such a version is released.
 
 ## Reporting a Vulnerability
 
@@ -153,10 +153,11 @@ in-range trust. Use opt-in only for snapshots you exported yourself.
 - Builds download a prebuilt ONNX Runtime (`ort` with `download-binaries`). Third-party
   license and notice obligations for redistributed binaries have not yet been reviewed.
 - Python dependencies for source checkouts of the MCP server are pinned in
-  `mcp-server/uv.lock` (`uv sync --locked`). The published `memoire-mcp` `0.1.0` does not use
-  that lockfile: it declares `mcp[cli]==1.27.1` and its other dependencies resolve at install
-  time. Dependency advisories that affect the published `0.1.0` artifacts can only be
-  addressed by publishing a new version.
+  `mcp-server/uv.lock` (`uv sync --locked`). The published `memoire-mcp` packages do not
+  use that lockfile: `0.1.0` declares `mcp[cli]==1.27.1`, `0.1.1` declares
+  `mcp[cli]>=1.30.0,<2`, and their other dependencies resolve at install time. Dependency
+  advisories that affect a published artifact can only be addressed by publishing a new
+  version.
 
 ## Hardening Checklist for Users
 
