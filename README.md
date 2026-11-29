@@ -413,7 +413,9 @@ Client configuration (any MCP stdio client; point at the virtualenv's script):
 (`claude mcp add ...`) and Cursor (`mcp.json`) is in [mcp-server/README.md](mcp-server/README.md).
 Setting `FASTEMBED_CACHE_DIR` (or `HF_HOME`)
 avoids a per-workspace model download; the first tool call that needs the embedder may
-take long enough to hit a client tool timeout while the model downloads.
+take long enough to hit a client tool timeout while the model downloads. Run
+`memoire-mcp --warmup` once with the same cache configuration to download the model and verify
+inference before first use (see [mcp-server/README.md](mcp-server/README.md#model-cache-and-warmup)).
 
 Database location precedence: `MEMOIRE_DB_PATH`, then `MEMOIRE_DB`, then
 `<workspace>/.memoire_path` (must resolve inside the workspace), then

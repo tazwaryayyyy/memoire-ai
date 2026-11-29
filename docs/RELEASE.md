@@ -140,7 +140,7 @@ python -c "import importlib.util as u; assert u.find_spec('server') is None and 
 
 ## Model Download And Offline Use
 
-The first real `remember()` or `recall()` call initializes FastEmbed and may download `all-MiniLM-L6-v2` (about 87 MiB: a 86.2 MiB `model.onnx` plus tokenizer and config files) into the model cache: `$HF_HOME` if set, else `$FASTEMBED_CACHE_DIR`, else `./.fastembed_cache` relative to the working directory. Set `FASTEMBED_CACHE_DIR` to share one cache. `memoire_health` only checks that the native extension imports; it does not download the model.
+The first real `remember()` or `recall()` call initializes FastEmbed and may download `all-MiniLM-L6-v2` (about 87 MiB: a 86.2 MiB `model.onnx` plus tokenizer and config files) into the model cache: `$HF_HOME` if set, else `$FASTEMBED_CACHE_DIR`, else `./.fastembed_cache` relative to the working directory. Set `FASTEMBED_CACHE_DIR` to share one cache. `memoire_health` checks that the native extension imports and reports `model_loaded_in_process` (whether the server process has loaded the model yet); it never opens a database or downloads the model. `memoire-mcp --warmup` downloads the model if needed and verifies a real `remember` + `recall` in a separate, short-lived process; the server still builds its own ONNX session from the cache (see `mcp-server/README.md`).
 
 For offline machines:
 

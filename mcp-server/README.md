@@ -45,7 +45,8 @@ If the server reports `native_library_unavailable`, run `maturin develop --relea
 inside `bindings/python` in the same virtualenv that runs the server.
 
 First use downloads the embedding model (about 87 MiB, from Hugging Face) unless it
-is already cached.
+is already cached. Run `memoire-mcp --warmup` once before you register the server with a client
+(see [Model cache and warmup](#model-cache-and-warmup)).
 
 ## MCP client configuration
 
@@ -54,11 +55,12 @@ installed (from PyPI or from a source checkout, see above). Replace the `/ABSOLU
 placeholders; on Windows use `...\.venv\Scripts\memoire-mcp.exe` and a path such as
 `C:\Users\you\.memoire\memoire.db`.
 
-Set `FASTEMBED_CACHE_DIR` to **one shared directory** in every client. Without it (and without
+Set `FASTEMBED_CACHE_DIR` to **one absolute, user-owned directory** in every client, and run
+`memoire-mcp --warmup` once with the same value before first use. Without it (and without
 `HF_HOME`), the embedding model (about 87 MiB) is downloaded into `./.fastembed_cache` relative to
-the server's working directory, i.e. once per project. The first tool call that needs the
-embedder downloads the model and can exceed a client's tool timeout; make one throwaway tool
-call right after setup to warm the cache before relying on it.
+the server's working directory, i.e. once per project, and the first tool call that needs the
+embedder can exceed a client's tool timeout. Details and the security caveat are in
+[Model cache and warmup](#model-cache-and-warmup).
 
 ### Claude Code
 
@@ -128,6 +130,57 @@ did not show an accuracy benefit for the default or for any other setting (the `
 numbers in it are exploratory and not inferential; see "Evidence so far" in the repository
 README). Choose a value for how many results you want to see, not for an expected accuracy gain.
 
+## Model cache and warmup
+
+The embedding model (`all-MiniLM-L6-v2`, about 87 MiB) is downloaded from Hugging Face the first
+time a tool needs the embedder: `memoire_remember` and `memoire_recall`, and also
+`memoire_count`, `memoire_status` and the other tools that open a database handle. On a slow link
+that one call can outlast a client's tool timeout. `memoire_health` never loads or downloads the
+model.
+
+**Where the cache lives.** The pinned `fastembed` crate (`=5.13.2`) decides, in this order:
+
+1. `HF_HOME`, if set. It wins even when `FASTEMBED_CACHE_DIR` is also set, which is then ignored.
+2. else `FASTEMBED_CACHE_DIR`, if set.
+3. else `./.fastembed_cache`, **relative to the server's working directory**.
+
+A variable that is set but empty still counts as set.
+
+**Recommendation.** Set `FASTEMBED_CACHE_DIR` to an absolute directory that only you can write,
+for example `~/.memoire/fastembed_cache` (Windows: `C:\Users\you\.memoire\fastembed_cache`), in
+the client's `env` block as in the examples above. Avoid relying on `./.fastembed_cache`: it
+sits inside whatever directory the client happens to start the server in, so every project
+downloads its own copy, and in a freshly cloned repository you do not trust, a `.fastembed_cache`
+that came with the clone would be read as model files. Anything that can write the cache
+directory can substitute model files (see "Supply Chain" in `SECURITY.md`).
+
+**Warm it up once**, before registering the server with a client:
+
+```bash
+export FASTEMBED_CACHE_DIR=/ABSOLUTE/PATH/TO/fastembed_cache
+memoire-mcp --warmup
+```
+
+```powershell
+$env:FASTEMBED_CACHE_DIR = "C:\Users\you\.memoire\fastembed_cache"
+memoire-mcp --warmup
+```
+
+`--warmup` downloads the model if it is missing, then runs one real `remember` and one real
+`recall` against a throwaway in-memory store (namespace `__warmup__`), so a broken download or a
+broken ONNX Runtime fails here and not in the middle of an agent session. It prints which cache
+directory it is using, warns when neither `HF_HOME` nor `FASTEMBED_CACHE_DIR` is set, exits `0`
+on success and non-zero on failure, writes only to stderr and opens no database file. It never
+starts the server and has no background mode.
+
+What it does **not** do: `--warmup` populates the disk cache and verifies inference in a
+separate, short-lived process. It does not preload a running server. The server still builds its
+own ONNX session from the cached files at its first tool call (no download, but not instant);
+`memoire_health` reports `model_loaded_in_process: false` until then. Warmup only helps if it sees
+the same cache configuration as the server: the same `HF_HOME` / `FASTEMBED_CACHE_DIR` value and,
+when neither is set, the same working directory. A variable you export in your shell is not
+necessarily visible to a server your client starts, so also put it in the client's `env` block.
+
 ## Database location
 
 Highest precedence first:
@@ -158,6 +211,17 @@ freshly remembered one. At most 1000 memories per call. `memoire_forget` is not 
 
 ## Tool notes
 
+- `memoire_health` returns `status: "ready"`, `native_extension_available` and
+  `model_loaded_in_process` (whether this server process has built a handle and so loaded the
+  model). It never opens a database, loads the model or downloads it. When the extension cannot
+  be imported it returns the usual `native_library_unavailable` error, with
+  `native_extension_available: false` under `error.details`.
+- A `memoire_recall` that returns no memories also carries a `hint` string (an empty result is
+  not proof that nothing relevant exists: the wrong database path or namespace, or the recall
+  policy, are the usual causes). A recall that returns memories has no `hint` key.
+- `memoire-mcp` with no arguments serves MCP over stdio exactly as before and writes only
+  JSON-RPC to stdout. `memoire-mcp --help` prints usage; unknown arguments are rejected
+  (exit code `2`).
 - `memoire_recall` and `memoire_recall_explained` return live memories only unless
   `include_shadow=true`, which is passed to the engine as `include_hidden` (hidden rows
   included, trial cap skipped). Each memory has an `exposure` label.

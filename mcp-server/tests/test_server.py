@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -737,8 +738,10 @@ def test_main_refuses_to_start_with_an_invalid_trial_cap(monkeypatch):
     monkeypatch.setenv("MEMOIRE_TRIAL_CAP", "-5")
     monkeypatch.setattr(server.mcp, "run", lambda **kw: pytest.fail("must not run"))
 
+    # An explicit empty argv: with `main()` argparse would read pytest's own sys.argv, and its
+    # own usage-error exit code is also 2, which could make this test pass for the wrong reason.
     with pytest.raises(SystemExit) as exc:
-        server.main()
+        server.main([])
 
     assert exc.value.code == 2
 
@@ -815,3 +818,351 @@ def test_thresholds_error_surfaces_as_a_tool_error(monkeypatch):
     response = server.memoire_namespace_health(SimpleNamespace(), probes=["a"])
 
     assert response["ok"] is False
+
+
+# ─── memoire_health: native availability and in-process model state ─────────
+
+def test_health_tool_reports_extension_and_model_state_without_building_a_handle(monkeypatch):
+    monkeypatch.setattr(server, "_get_lib", lambda: object())
+
+    response = server.memoire_health()
+
+    assert response["ok"] is True
+    assert response["status"] == "ready"
+    assert response["native_extension_available"] is True
+    assert response["model_loaded_in_process"] is False
+    assert FakeMemoire.instances == []
+
+    # A cached handle means a constructed Memoire, which means the model is loaded.
+    server._memoire_instances[("some.db", "default")] = object()
+    assert server.memoire_health()["model_loaded_in_process"] is True
+    assert FakeMemoire.instances == []
+
+
+def test_health_tool_after_a_real_tool_call_reports_the_model_loaded(monkeypatch):
+    monkeypatch.setattr(server, "_get_lib", lambda: object())
+    assert server.memoire_health()["model_loaded_in_process"] is False
+
+    server.memoire_count(SimpleNamespace())
+
+    assert server.memoire_health()["model_loaded_in_process"] is True
+
+
+def test_health_tool_failure_reports_native_unavailable_in_error_details(monkeypatch):
+    def fail():
+        raise RuntimeError("missing library")
+
+    monkeypatch.setattr(server, "_get_lib", fail)
+
+    response = server.memoire_health()
+
+    assert response["ok"] is False
+    assert response["error"]["code"] == "native_library_unavailable"
+    assert response["error"]["details"]["native_extension_available"] is False
+    assert "missing library" in response["error"]["details"]["exception"]
+    assert "model_loaded_in_process" not in response
+
+
+def test_health_tool_does_not_wait_for_the_instance_lock(monkeypatch):
+    # get_memoire holds _instance_lock while it builds a handle (model download included).
+    monkeypatch.setattr(server, "_get_lib", lambda: object())
+    results = []
+    with server._instance_lock:
+        worker = threading.Thread(target=lambda: results.append(server.memoire_health()))
+        worker.start()
+        worker.join(timeout=5)
+        finished = not worker.is_alive()
+    worker.join()
+
+    assert finished, "memoire_health blocked on _instance_lock"
+    assert results[0]["model_loaded_in_process"] is False
+
+
+def test_startup_health_check_shape_is_unchanged(monkeypatch):
+    monkeypatch.setattr(server, "_get_lib", lambda: object())
+
+    assert server.startup_health_check() == {"ok": True, "error": None, "status": "ready"}
+
+
+# ─── memoire_recall: hint only when nothing was returned ────────────────────
+
+class EmptyMemoire(FakeMemoire):
+    def __init__(self, db_path, namespace="default", **options):
+        super().__init__(db_path, namespace, **options)
+        self.memories = []
+
+
+def test_empty_recall_carries_a_hint_that_does_not_blame_the_query(monkeypatch):
+    monkeypatch.setattr(server, "Memoire", EmptyMemoire)
+
+    response = server.memoire_recall("anything", SimpleNamespace(), top_k=5)
+
+    assert response["ok"] is True
+    assert response["memories"] == []
+    assert response["hint"] == (
+        "No memories were returned for this namespace/database. Check the database path "
+        "(memoire_status) and namespace, or store a memory first; hidden or policy-filtered "
+        "memories are omitted by the recall policy.")
+    assert "specific" not in response["hint"]
+    # Tool output must not teach a client to bypass the recall policy.
+    assert "include_shadow" not in response["hint"]
+
+
+def test_empty_operator_view_recall_does_not_claim_hidden_rows_are_omitted(monkeypatch):
+    monkeypatch.setattr(server, "Memoire", EmptyMemoire)
+
+    response = server.memoire_recall(
+        "anything", SimpleNamespace(), top_k=5, include_shadow=True)
+
+    assert response["memories"] == []
+    assert response["hint"].endswith("or store a memory first.")
+    assert "omitted" not in response["hint"]
+    assert "include_shadow" not in response["hint"]
+
+
+def test_populated_recall_has_no_hint_key():
+    response = server.memoire_recall("q", SimpleNamespace(), top_k=5)
+
+    assert [item["id"] for item in response["memories"]] == [1]
+    assert "hint" not in response
+    assert set(response) == {"ok", "error", "memories"}
+
+
+def test_recall_error_envelope_has_no_hint(monkeypatch):
+    class Boom(FakeMemoire):
+        def recall(self, *args, **kwargs):
+            raise RuntimeError("engine down")
+
+    monkeypatch.setattr(server, "Memoire", Boom)
+
+    response = server.memoire_recall("q", SimpleNamespace())
+
+    assert response["ok"] is False
+    assert "hint" not in response
+
+
+# ─── CLI: argparse and --warmup ─────────────────────────────────────────────
+
+class ProbeMemoire:
+    """Stands in for the native handle that `--warmup` opens."""
+
+    instances = []
+    fail_at = None
+    stored = 1
+
+    def __init__(self, db_path, namespace="default", **options):
+        if ProbeMemoire.fail_at == "init":
+            raise RuntimeError("model download failed")
+        self.db_path, self.namespace, self.options = db_path, namespace, options
+        self.calls = []
+        self.closed = False
+        ProbeMemoire.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.closed = True
+
+    def remember(self, content):
+        if ProbeMemoire.fail_at == "remember":
+            raise RuntimeError("onnx inference failed")
+        self.calls.append(("remember", content))
+        return ProbeMemoire.stored
+
+    def recall(self, query, top_k=5, include_hidden=False):
+        if ProbeMemoire.fail_at == "recall":
+            raise RuntimeError("query embedding failed")
+        self.calls.append(("recall", query, top_k))
+        return []
+
+
+@pytest.fixture
+def warmup_env(monkeypatch):
+    ProbeMemoire.instances = []
+    ProbeMemoire.fail_at = None
+    ProbeMemoire.stored = 1
+    monkeypatch.setattr(server, "Memoire", ProbeMemoire)
+    monkeypatch.setattr(server, "_get_lib", lambda: object())
+    monkeypatch.setattr(server.mcp, "run", lambda **kw: pytest.fail("must not serve"))
+    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.delenv("FASTEMBED_CACHE_DIR", raising=False)
+    yield
+    ProbeMemoire.instances = []
+    ProbeMemoire.fail_at = None
+    ProbeMemoire.stored = 1
+
+
+def test_main_without_arguments_serves_stdio_and_writes_nothing_to_stdout(monkeypatch, capsys):
+    monkeypatch.setattr(server, "_get_lib", lambda: object())
+    runs = []
+    monkeypatch.setattr(server.mcp, "run", lambda **kw: runs.append(kw))
+
+    server.main([])
+
+    assert runs == [{"transport": "stdio"}]
+    assert capsys.readouterr().out == ""
+
+
+def test_main_help_exits_zero_without_serving(monkeypatch, capsys):
+    monkeypatch.setattr(server.mcp, "run", lambda **kw: pytest.fail("must not serve"))
+
+    with pytest.raises(SystemExit) as exc:
+        server.main(["--help"])
+
+    assert exc.value.code == 0
+    assert "--warmup" in capsys.readouterr().out
+
+
+def test_main_rejects_unknown_arguments_without_serving(monkeypatch, capsys):
+    monkeypatch.setattr(server.mcp, "run", lambda **kw: pytest.fail("must not serve"))
+
+    with pytest.raises(SystemExit) as exc:
+        server.main(["--warmup-and-run"])
+
+    assert exc.value.code == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_warmup_runs_remember_and_recall_probe_then_exits_zero(warmup_env, capsys):
+    with pytest.raises(SystemExit) as exc:
+        server.main(["--warmup"])
+
+    assert exc.value.code == 0
+    (probe,) = ProbeMemoire.instances
+    assert (probe.db_path, probe.namespace) == (":memory:", "__warmup__")
+    assert probe.options == {}  # engine defaults, including trial_cap, are untouched
+    assert probe.calls == [
+        ("remember", "Memoire warmup inference probe."),
+        ("recall", "warmup inference probe", 1),
+    ]
+    assert probe.closed is True
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "Warmup OK" in err
+    assert "own ONNX session" in err
+
+
+def test_warmup_never_uses_or_fills_the_server_handle_cache(warmup_env, monkeypatch):
+    monkeypatch.setenv("MEMOIRE_TRIAL_CAP", "oops")  # irrelevant to warmup, must not matter
+
+    with pytest.raises(SystemExit) as exc:
+        server.main(["--warmup"])
+
+    assert exc.value.code == 0
+    assert server._memoire_instances == {}
+    assert server.model_loaded_in_process() is False
+
+
+@pytest.mark.parametrize("stage", ["init", "remember", "recall"])
+def test_warmup_failure_goes_to_stderr_with_nonzero_exit(warmup_env, capsys, stage):
+    ProbeMemoire.fail_at = stage
+
+    with pytest.raises(SystemExit) as exc:
+        server.main(["--warmup"])
+
+    assert exc.value.code == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "memoire-mcp --warmup failed" in err
+    assert "Warmup OK" not in err
+
+
+def test_warmup_fails_when_the_probe_stores_nothing(warmup_env, capsys):
+    ProbeMemoire.stored = 0
+
+    with pytest.raises(SystemExit) as exc:
+        server.main(["--warmup"])
+
+    assert exc.value.code == 1
+    assert "stored no chunk" in capsys.readouterr().err
+
+
+def test_warmup_reports_a_missing_native_extension_and_does_not_open_a_handle(
+        warmup_env, monkeypatch, capsys):
+    def fail():
+        raise RuntimeError("missing library")
+
+    monkeypatch.setattr(server, "_get_lib", fail)
+
+    with pytest.raises(SystemExit) as exc:
+        server.main(["--warmup"])
+
+    assert exc.value.code == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "maturin develop" in err
+    assert ProbeMemoire.instances == []
+
+
+def test_warmup_warns_when_no_cache_variable_is_set(warmup_env, capsys):
+    with pytest.raises(SystemExit):
+        server.main(["--warmup"])
+
+    err = capsys.readouterr().err
+    assert os.path.abspath(".fastembed_cache") in err
+    assert "WARNING" in err
+    assert "FASTEMBED_CACHE_DIR" in err
+
+
+def test_warmup_names_the_cache_without_warning_when_fastembed_dir_is_set(
+        warmup_env, monkeypatch, capsys, workspace_tmp):
+    monkeypatch.setenv("FASTEMBED_CACHE_DIR", str(workspace_tmp / "cache"))
+
+    with pytest.raises(SystemExit):
+        server.main(["--warmup"])
+
+    err = capsys.readouterr().err
+    assert str(workspace_tmp / "cache") in err
+    assert "FASTEMBED_CACHE_DIR" in err
+    assert "WARNING" not in err
+
+
+def test_warmup_notes_that_hf_home_overrides_fastembed_dir(
+        warmup_env, monkeypatch, capsys, workspace_tmp):
+    monkeypatch.setenv("HF_HOME", str(workspace_tmp / "hf"))
+    monkeypatch.setenv("FASTEMBED_CACHE_DIR", str(workspace_tmp / "fe"))
+
+    with pytest.raises(SystemExit):
+        server.main(["--warmup"])
+
+    err = capsys.readouterr().err
+    assert str(workspace_tmp / "hf") in err
+    assert "HF_HOME takes precedence" in err
+
+
+def test_describe_model_cache_mirrors_the_fastembed_precedence(workspace_tmp):
+    default = os.path.abspath(".fastembed_cache")
+    assert server.describe_model_cache({}) == {"source": "default", "path": default}
+    assert server.describe_model_cache({"FASTEMBED_CACHE_DIR": "/c/fe"}) == {
+        "source": "FASTEMBED_CACHE_DIR", "path": os.path.abspath("/c/fe")}
+    both = {"HF_HOME": "/c/hf", "FASTEMBED_CACHE_DIR": "/c/fe"}
+    assert server.describe_model_cache(both) == {
+        "source": "HF_HOME", "path": os.path.abspath("/c/hf")}
+    # Rust's env::var treats a set-but-empty variable as set; so must the mirror.
+    assert server.describe_model_cache({"HF_HOME": ""})["source"] == "HF_HOME"
+    assert server.describe_model_cache({"FASTEMBED_CACHE_DIR": ""})["source"] == (
+        "FASTEMBED_CACHE_DIR")
+
+
+def _server_subprocess(workspace: Path, *args: str, stdin=subprocess.DEVNULL):
+    env = dict(os.environ)
+    env.update({"PYTHONPATH": str(MCP_SERVER_DIR), "HOME": str(workspace),
+                "USERPROFILE": str(workspace), "PYTHONIOENCODING": "utf-8"})
+    return subprocess.run([sys.executable, "-m", "memoire_mcp", *args], cwd=workspace,
+                          env=env, stdin=stdin, capture_output=True, timeout=120)
+
+
+def test_python_m_memoire_mcp_help_exits_zero_in_a_real_process(workspace_tmp):
+    result = _server_subprocess(workspace_tmp, "--help")
+
+    assert result.returncode == 0, result.stderr
+    assert b"--warmup" in result.stdout
+
+
+def test_server_start_with_closed_stdin_writes_zero_bytes_to_stdout(workspace_tmp):
+    # The real stdio loop sees EOF at once. Whether or not the native extension is available
+    # in this environment, nothing but JSON-RPC may ever reach stdout.
+    result = _server_subprocess(workspace_tmp)
+
+    assert result.stdout == b"", result.stdout

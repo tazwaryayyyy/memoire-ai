@@ -18,6 +18,35 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ---
 
 ## [Unreleased]
+### Added / Changed (Step 10, Batch 3: cold-start UX in `memoire-mcp`)
+`memoire-mcp` only; no version number is bumped. The engine, C ABI, SQLite schema, the
+`MEMOIRE_TRIAL_CAP` default (`1`), trust/decay math and the frozen evaluation are untouched.
+- **`memoire-mcp --warmup`.** Downloads the embedding model if it is not cached, then runs one real
+  `remember` and one real `recall` against a throwaway in-memory store (namespace `__warmup__`)
+  and exits `0`, or non-zero with the reason on stderr. It populates the disk cache and verifies
+  inference in a separate process; the server still builds its own ONNX session from the cache.
+  It prints the cache directory it resolves (`HF_HOME`, else `FASTEMBED_CACHE_DIR`, else
+  `./.fastembed_cache`, informational only) and warns when neither variable is set. Nothing goes
+  to stdout; there is no background warmup.
+- **`memoire-mcp` now parses its arguments.** No arguments still serves MCP over stdio and writes
+  only JSON-RPC to stdout. `--help` prints usage. Unknown arguments are now rejected with exit
+  code `2`; they used to be ignored. `server.main()` takes an optional `argv`.
+- **`memoire_health` reports `native_extension_available` and `model_loaded_in_process`** next to
+  the unchanged `status: "ready"`. `model_loaded_in_process` is true once the server process has
+  built a handle; it is read without taking the handle lock, so a health call does not wait for a
+  model download in progress. On failure `native_extension_available: false` is added under
+  `error.details`. It still never opens a database or loads the model.
+- **`memoire_recall` adds a `hint` only when it returns no memories.** It points at the database
+  path and namespace and at the recall policy, and does not suggest rephrasing the query (the
+  default recall has no relevance cutoff) or any way around the policy. Recalls that return
+  memories keep exactly the same keys as before.
+- **CI:** `package-smoke` restores the model cache and runs `memoire-mcp --warmup` from the
+  installed package (real inference, stdout must stay empty); the MCP unit tests cover the CLI,
+  the health fields and the hint with mocks.
+- **Docs:** `mcp-server/README.md` documents the cache precedence, an absolute user-owned
+  `FASTEMBED_CACHE_DIR`, the untrusted-repository caveat for `./.fastembed_cache`, and what
+  `--warmup` does and does not do; it replaces the "make one throwaway tool call" advice.
+
 ### Fixed / Changed (Step 10, Batch 2: exposure vs decay, feedback idempotency)
 Behaviour changes relative to the published `0.1.0` (no version number is bumped here):
 - **`exposure` follows decayed trust.** The `follow` label was derived from the raw counts
