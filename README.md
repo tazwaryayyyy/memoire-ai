@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Build](https://github.com/tazwaryayyyy/memoire-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/tazwaryayyyy/memoire-ai/actions)
 
-> **Status: `0.1.0` (alpha) — published on [PyPI (`memoire-engine` / `memoire-mcp`)](https://pypi.org/project/memoire-mcp/), [crates.io (`memoire-engine`)](https://crates.io/crates/memoire-engine), and the [Official MCP Registry](https://registry.modelcontextprotocol.io/).**
+> **Status: `0.1.1` (alpha) — published on [PyPI (`memoire-engine` / `memoire-mcp`)](https://pypi.org/project/memoire-mcp/), [crates.io (`memoire-engine`)](https://crates.io/crates/memoire-engine), and the [Official MCP Registry](https://registry.modelcontextprotocol.io/).**
 > Prebuilt Python wheels cover Linux `x86_64` (`manylinux_2_28`), macOS `arm64`, and
 > Windows `x86_64` only. The unrelated PyPI project `memoire` is a different package; do not
 > install it expecting this one.
@@ -76,9 +76,9 @@ tests only.
 
 | Component | Path | v0.1 status |
 |---|---|---|
-| Rust core (`memoire-engine`, lib name `memoire`) | `src/` | **Supported** (`crates.io` `0.1.0`) |
-| Python SDK (`memoire-engine`, `import memoire_engine`) | `bindings/python/` | **Supported** (PyPI `0.1.0`: Linux `x86_64`, macOS `arm64`, Windows `x86_64`) |
-| MCP server (`memoire-mcp`, `python -m memoire_mcp`) | `mcp-server/` | **Supported** (PyPI `0.1.0` & Official MCP Registry) |
+| Rust core (`memoire-engine`, lib name `memoire`) | `src/` | **Supported** (`crates.io` `0.1.1`) |
+| Python SDK (`memoire-engine`, `import memoire_engine`) | `bindings/python/` | **Supported** (PyPI `0.1.1`: Linux `x86_64`, macOS `arm64`, Windows `x86_64`) |
+| MCP server (`memoire-mcp`, `python -m memoire_mcp`) | `mcp-server/` | **Supported** (PyPI `0.1.1` & Official MCP Registry) |
 | CLI (`memoire-cli`) | `src/bin/cli.rs` | Secondary: tested, built from source |
 | C FFI (`libmemoire`, `include/memoire.h`) | `src/ffi.rs` | Secondary: header/ABI parity is tested; the Node and Go wrappers on top of it are not maintained. See [docs/FFI_GUIDE.md](docs/FFI_GUIDE.md) |
 | HTTP server (`memoire-server`) | `src/bin/memoire_server.rs` | **Experimental, local-only** (loopback bind, no option to change it) |
@@ -157,7 +157,7 @@ with Memoire("agent.db", namespace="billing-agent") as m:
 
 ### Rust
 
-Published on crates.io as `memoire-engine` (`0.1.0`; `cargo add memoire-engine`). The library
+Published on crates.io as `memoire-engine` (`0.1.1`; `cargo add memoire-engine`). The library
 target is named `memoire`:
 
 ```rust
@@ -532,23 +532,24 @@ condition), one seed, conflicting lessons plus one deliberately wrong "poison" l
    constants. They are configurable, not validated or calibrated.
 4. **Not offline on cold start** (model download), and the default cache directory is
    relative to the working directory (see [Model cache](#model-cache-and-offline-use)).
-5. **Limited wheel platforms & `0.1.0` metadata lag.** `0.1.0` wheels are built and
-   smoke-tested for Linux `x86_64` (`manylinux_2_28`), macOS `arm64`, and Windows `x86_64`
-   only. There is no PyPI sdist for `memoire-engine`, so macOS `x86_64`, Linux `aarch64`, and
-   musl have no wheel and must build from source (see [docs/RELEASE.md](docs/RELEASE.md)).
-   The `v0.1.0` PyPI wheels (`e69154d`) shipped the earlier draft notices and `~23 MB` text;
-   `main` and the `crates.io` `0.1.0` crate carry the full 381-crate `THIRD_PARTY_NOTICES.md`
+5. **Limited wheel platforms & `0.1.0` metadata lag.** The release workflow builds and
+   smoke-tests `memoire-engine` wheels for Linux `x86_64` (`manylinux_2_28`), macOS `arm64`, and
+   Windows `x86_64` only. There is no PyPI sdist for `memoire-engine`, so macOS `x86_64`, Linux
+   `aarch64`, and musl have no wheel and must build from source (see
+   [docs/RELEASE.md](docs/RELEASE.md)). The immutable `0.1.0` publications differ from `0.1.1`:
+   the `v0.1.0` PyPI wheels (`e69154d`) shipped the earlier draft notices and `~23 MB` text,
+   while the `crates.io` `0.1.0` crate carries the full 381-crate `THIRD_PARTY_NOTICES.md`
    inventory (summaries only, without full upstream license texts; ONNX Runtime notices are
    linked, not bundled). The published `0.1.0` metadata on PyPI, crates.io and the MCP
-   Registry still links to the old `Memorie-AI` repository name (GitHub redirects it) and cannot
-   change until a new version is published. PyPI `memoire-mcp` `0.1.0` also pins
-   `mcp[cli]==1.27.1` exactly.
+   Registry still links to the old `Memorie-AI` repository name (GitHub redirects it), and PyPI
+   `memoire-mcp` `0.1.0` pins `mcp[cli]==1.27.1` exactly. `0.1.1` metadata uses the
+   `memoire-ai` URLs and `mcp[cli]>=1.30.0,<2`.
 6. **Python wrapper gap** (`recall_reranked`) and per-query `Memoire` construction in
    `memoire_engine.adapters` (reloads the embedder on each retrieval).
 7. Other known debt: `resolve_contradictions_for_id` skips new memories whose polarity is
-   neutral; there is no automated test with a real NLI model; the one-vote-per-session rule
-   only compares against the most recent reinforcing session; some source comments contain
-   mojibake.
+   neutral; there is no automated test with a real NLI model; the MCP server uses one
+   session id per process, so a memory can be reinforced at most once per server process; some
+   source comments contain mojibake.
 
 ## Tests and CI
 

@@ -52,6 +52,14 @@ Never move or delete a published tag, and never reuse a published version number
    - `bindings/python/pyproject.toml`
    - `mcp-server/pyproject.toml`
    - `bindings/python/memoire_engine/__init__.py`
+   - `mcp-server/server.json` (both `version` and `packages[0].version`)
+   - the `memoire-engine` pin in `mcp-server/pyproject.toml`, written as `>=X.Y.Z,<A.B.C` (the
+     lower bound is the engine version `memoire-mcp` needs; `scripts/check_release_metadata.py`
+     fails when the pin does not admit the engine version or is not in that form)
+   - then refresh `Cargo.lock` and `mcp-server/uv.lock` (the workspace crate and the two editable
+     packages carry the version) and regenerate the notices as described below.
+   `dashboard/package.json` and `bindings/node/package.json` are not release artifacts and are
+   versioned independently.
 2. Update `CHANGELOG.md`.
 3. Run:
 
@@ -107,7 +115,7 @@ python scripts/generate_third_party_notices.py --check  # exit 1 if stale (also 
 
 Order matters because each later step checks the earlier one:
 
-1. `memoire-engine` to PyPI (the `memoire-mcp` wheel depends on `memoire-engine>=0.1.0,<0.2.0`).
+1. `memoire-engine` to PyPI (the `memoire-mcp` wheel depends on the `memoire-engine` range in `mcp-server/pyproject.toml`, currently `>=0.1.1,<0.2.0`).
 2. `memoire-mcp` to PyPI. Its README must contain `mcp-name: io.github.tazwaryayyyy/memoire-mcp`.
 3. MCP Registry: from `mcp-server/`, `mcp-publisher validate`, then `mcp-publisher login github`
    and `mcp-publisher publish`. The registry only accepts a `server.json` whose package version is

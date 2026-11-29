@@ -11,7 +11,7 @@ MCP stdio server for Memoire. Python package: `memoire_mcp`. Console script:
 uvx memoire-mcp          # or: pip install memoire-mcp
 ```
 
-`memoire-mcp` `0.1.0` is on PyPI. It depends on `memoire-engine` (import name `memoire_engine`),
+`memoire-mcp` `0.1.1` is on PyPI. It depends on `memoire-engine` `>=0.1.1,<0.2.0` (import name `memoire_engine`),
 which has prebuilt wheels only for Linux `x86_64` (`manylinux_2_28`), macOS `arm64` and Windows
 `x86_64` and no sdist, so installing `memoire-mcp` fails on other platforms unless you build from
 source (below). The unrelated PyPI project `memoire` must never be installed in its place.
@@ -116,8 +116,8 @@ Put this in `~/.cursor/mcp.json` (all projects) or `<project>/.cursor/mcp.json`:
 
 The old `python /path/to/mcp-server/server.py` invocation no longer exists. `uvx memoire-mcp`
 also works: the maintainer ran `uvx memoire-mcp==0.1.0` end to end by hand (remember, recall and
-feedback across sessions). That run is not part of CI, and the client configuration blocks above
-have not been tested with `uvx`.
+feedback across sessions). That run was on `0.1.0` and has not been repeated for `0.1.1`; it is
+not part of CI, and the client configuration blocks above have not been tested with `uvx`.
 
 ### `MEMOIRE_TRIAL_CAP`
 
