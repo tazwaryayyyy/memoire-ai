@@ -1,16 +1,22 @@
+import asyncio
 from dataclasses import dataclass
+import functools
+import inspect
 import json
 import logging
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import re
 import sys
 import threading
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from memoire_mcp import server
 
@@ -1166,3 +1172,318 @@ def test_server_start_with_closed_stdin_writes_zero_bytes_to_stdout(workspace_tm
     result = _server_subprocess(workspace_tmp)
 
     assert result.stdout == b"", result.stdout
+
+
+# ─── tool schemas, descriptions and MCP annotations (Batch 4) ───────────────
+
+def _hints(destructive, idempotent):
+    return {"readOnlyHint": False, "destructiveHint": destructive,
+            "idempotentHint": idempotent, "openWorldHint": False}
+
+
+# readOnlyHint=True tools leave destructive/idempotent unset: the spec says they only
+# matter for tools that are not read-only.
+_READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
+
+EXPECTED_ANNOTATIONS = {
+    "memoire_remember": _hints(destructive=True, idempotent=False),
+    "memoire_recall": _hints(destructive=False, idempotent=False),
+    "memoire_reinforce": _hints(destructive=False, idempotent=False),
+    "memoire_penalize": _hints(destructive=True, idempotent=False),
+    "memoire_batch_feedback": _hints(destructive=True, idempotent=False),
+    "memoire_recall_explained": _hints(destructive=False, idempotent=False),
+    "memoire_identify_gaps": _hints(destructive=False, idempotent=False),
+    "memoire_namespace_health": _hints(destructive=False, idempotent=False),
+    "memoire_status": _READ_ONLY,
+    "memoire_health": _READ_ONLY,
+    "memoire_resolve_conflicts": _hints(destructive=True, idempotent=False),
+    "memoire_forget": _hints(destructive=True, idempotent=True),
+    "memoire_count": _READ_ONLY,
+    "memoire_export": _READ_ONLY,
+    "memoire_clear": _hints(destructive=True, idempotent=True),
+    "memoire_import": _hints(destructive=True, idempotent=False),
+}
+ADMIN_ONLY_TOOLS = {"memoire_clear", "memoire_import"}
+STANDARD_TOOLS = set(EXPECTED_ANNOTATIONS) - ADMIN_ONLY_TOOLS
+
+_E = inspect.Parameter.empty
+# (name, default) in declaration order, ctx included: positional call conventions matter.
+_RECALL_SIG = [("query", _E), ("ctx", _E), ("top_k", 5), ("include_shadow", False),
+               ("namespace", "default")]
+_ID_SIG = [("memory_id", _E), ("ctx", _E), ("namespace", "default")]
+_NS_SIG = [("ctx", _E), ("namespace", "default")]
+EXPECTED_SIGNATURES = {
+    "memoire_remember": [("content", _E), ("ctx", _E), ("namespace", "default")],
+    "memoire_recall": _RECALL_SIG,
+    "memoire_reinforce": [("memory_id", _E), ("agent_output", _E), ("task_succeeded", _E),
+                          ("ctx", _E), ("namespace", "default")],
+    "memoire_penalize": [("memory_ids", _E), ("failure_severity", _E), ("ctx", _E),
+                         ("namespace", "default"), ("event_id", None)],
+    "memoire_batch_feedback": [("memory_ids", _E), ("task_succeeded", _E), ("task_output", _E),
+                               ("ctx", _E), ("namespace", "default"), ("event_id", None)],
+    "memoire_recall_explained": _RECALL_SIG,
+    "memoire_identify_gaps": [("queries", _E), ("ctx", _E), ("top_k", 3), ("min_trust", None),
+                              ("namespace", "default")],
+    "memoire_namespace_health": [("ctx", _E), ("probes", None), ("namespace", "default")],
+    "memoire_status": _NS_SIG,
+    "memoire_health": [],
+    "memoire_resolve_conflicts": _ID_SIG,
+    "memoire_forget": _ID_SIG,
+    "memoire_count": _NS_SIG,
+    "memoire_clear": _NS_SIG,
+    "memoire_export": _NS_SIG,
+    "memoire_import": [("snapshot", _E), ("ctx", _E), ("namespace", "default")],
+}
+# Required (no default) parameters as they appear in the published JSON schema; ctx is
+# injected by FastMCP and must never show up there.
+EXPECTED_REQUIRED = {
+    name: sorted(p for p, d in params if d is _E and p != "ctx")
+    for name, params in EXPECTED_SIGNATURES.items()
+}
+
+
+@functools.lru_cache(maxsize=None)
+def _listed_tool_specs(admin_flag):
+    """`list_tools()` as a real server process publishes it (schema, annotations, docs)."""
+    env = {k: v for k, v in os.environ.items() if k != "MEMOIRE_ENABLE_ADMIN_TOOLS"}
+    if admin_flag is not None:
+        env["MEMOIRE_ENABLE_ADMIN_TOOLS"] = admin_flag
+    code = (
+        "import asyncio, json, sys\n"
+        f"sys.path.insert(0, {str(MCP_SERVER_DIR)!r})\n"
+        f"sys.path.append({str(SOURCE_BINDINGS)!r})\n"
+        "import memoire_mcp.server as s\n"
+        "out = {}\n"
+        "for t in asyncio.run(s.mcp.list_tools()):\n"
+        "    wire = t.model_dump(by_alias=True, exclude_none=True)\n"
+        "    out[t.name] = {\n"
+        "        'description': t.description or '',\n"
+        "        'properties': t.inputSchema.get('properties', {}),\n"
+        "        'required': t.inputSchema.get('required', []),\n"
+        "        'wire_annotations': wire.get('annotations'),\n"
+        "        'full_annotations': None if t.annotations is None else\n"
+        "            t.annotations.model_dump(by_alias=True),\n"
+        "    }\n"
+        "print(json.dumps(out))\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
+                            text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+_MODES = [pytest.param(None, STANDARD_TOOLS, id="default-14"),
+          pytest.param("1", set(EXPECTED_ANNOTATIONS), id="admin-16")]
+
+
+def test_expected_tool_counts():
+    assert len(STANDARD_TOOLS) == 14
+    assert len(EXPECTED_ANNOTATIONS) == 16
+
+
+@pytest.mark.parametrize("flag,expected_names", _MODES)
+def test_list_tools_publishes_exactly_the_expected_tools(flag, expected_names):
+    assert set(_listed_tool_specs(flag)) == expected_names
+
+
+@pytest.mark.parametrize("flag,expected_names", _MODES)
+def test_every_listed_tool_carries_the_exact_annotations(flag, expected_names):
+    specs = _listed_tool_specs(flag)
+
+    for name in expected_names:
+        wire = specs[name]["wire_annotations"]
+        assert wire is not None, name
+        assert wire == EXPECTED_ANNOTATIONS[name], name
+
+
+@pytest.mark.parametrize("flag,expected_names", _MODES)
+def test_annotations_use_camel_case_wire_keys(flag, expected_names):
+    specs = _listed_tool_specs(flag)
+    camel = {"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"}
+
+    for name in expected_names:
+        wire = specs[name]["wire_annotations"]
+        assert set(wire) <= camel, (name, sorted(wire))
+        # by_alias dump (without exclude_none) lists every field, still camelCase.
+        assert set(specs[name]["full_annotations"]) == camel | {"title"}, name
+        # The server never claims a title and never leaves open-world at its default.
+        assert specs[name]["full_annotations"]["title"] is None, name
+        assert wire["openWorldHint"] is False, name
+
+
+def test_read_only_tools_do_not_claim_destructive_or_idempotent_hints():
+    specs = _listed_tool_specs("1")
+    read_only = {n for n, h in EXPECTED_ANNOTATIONS.items() if h["readOnlyHint"]}
+
+    assert read_only == {"memoire_status", "memoire_health", "memoire_count", "memoire_export"}
+    for name in read_only:
+        assert set(specs[name]["wire_annotations"]) == {"readOnlyHint", "openWorldHint"}
+
+
+def test_only_forget_and_clear_are_idempotent():
+    idempotent = {n for n, h in EXPECTED_ANNOTATIONS.items() if h.get("idempotentHint")}
+
+    assert idempotent == {"memoire_forget", "memoire_clear"}
+
+
+def test_exactly_the_seven_destructive_tools_are_flagged():
+    destructive = {n for n, h in EXPECTED_ANNOTATIONS.items() if h.get("destructiveHint")}
+
+    assert destructive == {
+        "memoire_remember", "memoire_penalize", "memoire_batch_feedback",
+        "memoire_resolve_conflicts", "memoire_forget", "memoire_clear", "memoire_import"}
+
+
+@pytest.mark.parametrize("flag,expected_names", _MODES)
+def test_every_non_ctx_parameter_has_a_description(flag, expected_names):
+    specs = _listed_tool_specs(flag)
+
+    for name in expected_names:
+        properties = specs[name]["properties"]
+        assert "ctx" not in properties, name
+        assert list(properties) == [p for p, _ in EXPECTED_SIGNATURES[name] if p != "ctx"], name
+        for prop, schema in properties.items():
+            assert str(schema.get("description", "")).strip(), (name, prop)
+
+
+@pytest.mark.parametrize("flag,expected_names", _MODES)
+def test_published_required_parameters_and_defaults_are_unchanged(flag, expected_names):
+    specs = _listed_tool_specs(flag)
+
+    for name in expected_names:
+        assert sorted(specs[name]["required"]) == EXPECTED_REQUIRED[name], name
+        for param, default in EXPECTED_SIGNATURES[name]:
+            if param != "ctx" and default is not _E:
+                assert specs[name]["properties"][param].get("default") == default, (name, param)
+
+
+@pytest.mark.parametrize("flag,expected_names", _MODES)
+def test_tool_descriptions_are_present_and_concise(flag, expected_names):
+    specs = _listed_tool_specs(flag)
+
+    for name in expected_names:
+        description = specs[name]["description"].strip()
+        assert description, name
+        assert len(description) <= 900, (name, len(description))
+
+
+def test_no_description_recommends_include_shadow():
+    specs = _listed_tool_specs("1")
+    texts = []
+    for name, spec in specs.items():
+        texts.append(spec["description"])
+        texts.extend(str(p.get("description", "")) for p in spec["properties"].values())
+    texts.extend([server.empty_recall_hint(False), server.empty_recall_hint(True)])
+
+    for text in texts:
+        assert not re.search(r"include_shadow\s*=\s*true", text, re.IGNORECASE), text
+    param = specs["memoire_recall"]["properties"]["include_shadow"]["description"]
+    assert "Leave false" in param
+
+
+def test_documented_caveats_stay_in_the_descriptions():
+    specs = _listed_tool_specs("1")
+
+    # An empty database is created at an unknown path: a zero count may mean a wrong path.
+    assert "empty database" in specs["memoire_status"]["description"]
+    assert "wrong path" in specs["memoire_status"]["description"]
+    # resolved=true does not mean a conflict was found, or even that the id exists.
+    assert "even if the id does not exist" in specs["memoire_resolve_conflicts"]["description"]
+    # Export must not be a dead end when the admin tools are off.
+    assert "MEMOIRE_ENABLE_ADMIN_TOOLS=1" in specs["memoire_export"]["description"]
+    assert "MEMOIRE_ENABLE_ADMIN_TOOLS=1" in specs["memoire_import"]["description"]
+    assert "MEMOIRE_ENABLE_ADMIN_TOOLS=1" in specs["memoire_clear"]["description"]
+    # Both feedback tools can quarantine, and MCP offers no way back.
+    for name in ("memoire_penalize", "memoire_batch_feedback"):
+        assert "quarantine" in specs[name]["description"], name
+    # failure_severity is a gate, never a weight.
+    gate = specs["memoire_penalize"]["properties"]["failure_severity"]["description"]
+    assert "not a weight" in gate and "exactly one failure" in gate
+    event_id = specs["memoire_penalize"]["properties"]["event_id"]["description"]
+    assert "256" in event_id
+
+
+@pytest.mark.parametrize("name", sorted(EXPECTED_SIGNATURES))
+def test_tool_signatures_keep_names_order_and_defaults(name):
+    fn = getattr(server, name)
+
+    actual = [(p.name, p.default) for p in inspect.signature(fn).parameters.values()]
+
+    assert actual == EXPECTED_SIGNATURES[name]
+
+
+@pytest.mark.parametrize("name", sorted(set(EXPECTED_SIGNATURES) - {"memoire_health"}))
+def test_ctx_stays_a_bare_context_annotation(name):
+    parameters = inspect.signature(getattr(server, name)).parameters
+
+    assert parameters["ctx"].annotation is server.Context
+
+
+def test_direct_positional_and_keyword_calls_still_work():
+    ctx = SimpleNamespace()
+
+    assert server.memoire_recall("q", ctx, 1, False, "ns")["ok"] is True
+    assert server.memoire_recall(query="q", ctx=ctx, top_k=1)["ok"] is True
+    assert server.memoire_penalize([1], 1.0, ctx, "ns", "evt-1")["ok"] is True
+    assert server.memoire_batch_feedback(
+        [1], True, "out", ctx, "ns", None)["ok"] is True
+    assert server.memoire_identify_gaps(["q"], ctx, 2, 0.5, "ns")["ok"] is True
+    assert server.memoire_namespace_health(ctx, ["p"], "ns")["ok"] is True
+
+
+def test_admin_tool_forwards_annotations_when_enabled(monkeypatch):
+    monkeypatch.setenv("MEMOIRE_ENABLE_ADMIN_TOOLS", "1")
+    fresh = FastMCP("admin-annotations-probe")
+    monkeypatch.setattr(server, "mcp", fresh)
+    annotations = ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+
+    @server.admin_tool(annotations=annotations)
+    def dummy_admin(ctx: server.Context, namespace: str = "default") -> dict:
+        """Dummy admin tool."""
+        return {"ok": True}
+
+    tools = asyncio.run(fresh.list_tools())
+    assert [t.name for t in tools] == ["dummy_admin"]
+    assert tools[0].annotations == annotations
+    assert dummy_admin.__name__ == "dummy_admin"
+    # Defence in depth survives the new decorator form: the flag is re-read on every call.
+    monkeypatch.delenv("MEMOIRE_ENABLE_ADMIN_TOOLS")
+    assert dummy_admin(SimpleNamespace())["error"]["code"] == "admin_tools_disabled"
+
+
+def test_admin_tool_is_unlisted_and_refuses_in_both_decorator_forms_when_disabled(monkeypatch):
+    fresh = FastMCP("admin-disabled-probe")
+    monkeypatch.setattr(server, "mcp", fresh)
+
+    @server.admin_tool
+    def bare_admin(ctx: server.Context) -> dict:
+        """Bare form."""
+        return {"ok": True}
+
+    @server.admin_tool(annotations=ToolAnnotations(readOnlyHint=False))
+    def annotated_admin(ctx: server.Context) -> dict:
+        """Annotated form."""
+        return {"ok": True}
+
+    assert asyncio.run(fresh.list_tools()) == []
+    for fn in (bare_admin, annotated_admin):
+        assert fn(SimpleNamespace())["error"]["code"] == "admin_tools_disabled"
+
+
+def test_admin_tool_runs_the_wrapped_function_when_enabled_in_both_forms(monkeypatch):
+    monkeypatch.setenv("MEMOIRE_ENABLE_ADMIN_TOOLS", "1")
+    monkeypatch.setattr(server, "mcp", FastMCP("admin-enabled-probe"))
+
+    @server.admin_tool
+    def bare_admin(ctx: server.Context, namespace: str = "default") -> dict:
+        """Bare form."""
+        return {"ok": True, "namespace": namespace}
+
+    @server.admin_tool(annotations=None)
+    def plain_admin(ctx: server.Context, namespace: str = "default") -> dict:
+        """No annotations."""
+        return {"ok": True, "namespace": namespace}
+
+    assert bare_admin(SimpleNamespace(), "x") == {"ok": True, "namespace": "x"}
+    assert plain_admin(SimpleNamespace()) == {"ok": True, "namespace": "default"}

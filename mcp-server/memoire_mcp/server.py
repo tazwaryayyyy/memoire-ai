@@ -10,10 +10,14 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar
+from typing import (
+    Annotated, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar,
+)
 from urllib.parse import unquote, urlparse
 
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.types import ToolAnnotations
+from pydantic import Field
 
 # Prefer an installed `memoire_engine` (pip / uv / `maturin develop`). Only when
 # it is not importable at all do we fall back to the source checkout's
@@ -237,26 +241,38 @@ def admin_tools_enabled() -> bool:
     return os.environ.get("MEMOIRE_ENABLE_ADMIN_TOOLS", "").strip().lower() in _TRUTHY
 
 
-def admin_tool(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Expose `fn` as an MCP tool only if MEMOIRE_ENABLE_ADMIN_TOOLS is truthy.
+def admin_tool(
+    fn: Optional[Callable[..., Any]] = None,
+    *,
+    annotations: Optional[ToolAnnotations] = None,
+) -> Any:
+    """Expose a function as an MCP tool only if MEMOIRE_ENABLE_ADMIN_TOOLS is truthy.
+
+    Usable bare (`@admin_tool`) or with MCP annotations
+    (`@admin_tool(annotations=ToolAnnotations(...))`).
 
     An LLM agent (and anything that can steer it, such as injected text in a
     fetched page) must not be able to wipe or bulk-load memory by default.
     The flag is read when the module is imported, which decides whether the
     tool is listed at all, and again on every call as defence in depth.
     """
-    @functools.wraps(fn)
-    def guarded(*args: Any, **kwargs: Any) -> Any:
-        if not admin_tools_enabled():
-            logger.warning("event=admin_tool_denied tool=%s", fn.__name__)
-            return error_response(
-                "admin_tools_disabled",
-                f"{fn.__name__} is disabled by server configuration; the operator "
-                "can enable it with MEMOIRE_ENABLE_ADMIN_TOOLS=1.",
-            )
-        return fn(*args, **kwargs)
+    def decorate(func: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(func)
+        def guarded(*args: Any, **kwargs: Any) -> Any:
+            if not admin_tools_enabled():
+                logger.warning("event=admin_tool_denied tool=%s", func.__name__)
+                return error_response(
+                    "admin_tools_disabled",
+                    f"{func.__name__} is disabled by server configuration; the operator "
+                    "can enable it with MEMOIRE_ENABLE_ADMIN_TOOLS=1.",
+                )
+            return func(*args, **kwargs)
 
-    return mcp.tool()(guarded) if admin_tools_enabled() else guarded
+        if admin_tools_enabled():
+            return mcp.tool(annotations=annotations)(guarded)
+        return guarded
+
+    return decorate if fn is None else decorate(fn)
 
 
 # Upper bound on one memoire_import call: every entry is re-embedded.
@@ -439,10 +455,51 @@ def get_memoire_lock(db_path: str, namespace: str = "default") -> threading.Lock
     return _memoire_locks[cache_key]
 
 
-@mcp.tool()
-def memoire_remember(content: str, ctx: Context, namespace: str = "default") -> dict:
+_NamespaceParam = Annotated[
+    str,
+    Field(description=(
+        "Memory namespace to operate on. Namespaces share one database file but never "
+        "read or change each other's rows. Default: default.")),
+]
+_RecallQueryParam = Annotated[
+    str,
+    Field(description="Natural-language text to search for. Must not be blank."),
+]
+_RecallTopKParam = Annotated[
+    int,
+    Field(description=(
+        "Maximum number of memories to return, 1 to 50 (default 5). Values outside "
+        "that range are rejected.")),
+]
+_IncludeShadowParam = Annotated[
+    bool,
+    Field(description=(
+        "Operator/debugging view: also return hidden memories (shadow, probationary, "
+        "quarantined) and skip the trial cap. Leave false for normal use. Default false.")),
+]
+_MemoryIdsParam = Annotated[
+    List[int],
+    Field(description=(
+        "Ids of the memories to give feedback on (positive integers from memoire_remember "
+        "or memoire_recall). Must not be empty; repeated ids count once.")),
+]
+
+
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
+def memoire_remember(
+    content: Annotated[str, Field(description=(
+        "Text to store. It is split into chunks that are embedded and saved separately. "
+        "Must not be blank."))],
+    ctx: Context,
+    namespace: _NamespaceParam = "default",
+) -> dict:
     """
-    Chunk, embed, and store `content` as searchable memory.
+    Chunk, embed and store `content` as new memories; returns `chunks_stored` and `memory_ids`.
+    A chunk identical to an existing memory is skipped and gets no id. A new chunk that
+    contradicts an existing memory can cause one of the two to be hidden from default recall,
+    and MCP has no tool to undo that. To read memories use memoire_recall; to give feedback
+    on one use memoire_reinforce or memoire_penalize.
     """
     if not content or not content.strip():
         return error_response("invalid_argument", "content must not be empty")
@@ -476,17 +533,23 @@ def empty_recall_hint(include_shadow: bool) -> str:
             "; hidden or policy-filtered memories are omitted by the recall policy.")
 
 
-@mcp.tool()
-def memoire_recall(query: str, ctx: Context, top_k: int = 5, include_shadow: bool = False, namespace: str = "default") -> dict:
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+def memoire_recall(
+    query: _RecallQueryParam,
+    ctx: Context,
+    top_k: _RecallTopKParam = 5,
+    include_shadow: _IncludeShadowParam = False,
+    namespace: _NamespaceParam = "default",
+) -> dict:
     """
-    Return the `top_k` memories most semantically similar to `query`.
-
-    Each memory carries an `exposure` label: "follow" (verified, trust >= 0.70),
+    Return up to `top_k` memories most similar to `query`, each with trust, uncertainty,
+    state, a `status` message and an `exposure` label: "follow" (verified, trust >= 0.70),
     "hint" (some feedback, lower trust), "trial" (no feedback yet) or "hidden".
-    At most `trial_cap` (engine default 1, MEMOIRE_TRIAL_CAP) trial memories are
-    returned per call, so until feedback arrives a recall can return a single result.
-    If include_shadow is True the operator view is returned instead: hidden rows
-    (shadow, probationary, quarantined) are included and the trial cap is skipped.
+    Default recall returns only live memories and at most `trial_cap` unverified ones
+    (engine default 1, MEMOIRE_TRIAL_CAP), so before any feedback it can return a single
+    result; an empty result carries a `hint`. It updates `last_used_at` on the memories it
+    returns; use memoire_recall_explained when you also need the ranking reasons.
     """
     if not query or not query.strip():
         return error_response("invalid_argument", "query must not be empty")
@@ -519,10 +582,25 @@ def memoire_recall(query: str, ctx: Context, top_k: int = 5, include_shadow: boo
         return error_response("recall_failed", str(e))
 
 
-@mcp.tool()
-def memoire_reinforce(memory_id: int, agent_output: str, task_succeeded: bool, ctx: Context, namespace: str = "default") -> dict:
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+def memoire_reinforce(
+    memory_id: Annotated[int, Field(description=(
+        "Id of the memory to reinforce: a positive integer from memoire_remember or "
+        "memoire_recall."))],
+    agent_output: Annotated[str, Field(description=(
+        "Output the agent produced while doing the task; used to decide whether the memory "
+        "was actually used. Must not be blank."))],
+    task_succeeded: Annotated[bool, Field(description=(
+        "True only if the task is known to have succeeded. Do not guess."))],
+    ctx: Context,
+    namespace: _NamespaceParam = "default",
+) -> dict:
     """
-    Conditionally reinforce a memory based on actual use.
+    Reinforce one memory based on actual use; returns `reinforced`, which reports whether
+    feedback was recorded. A memory is reinforced at most once per server session.
+    For several memories with one verdict use memoire_batch_feedback; to record a failure
+    use memoire_penalize.
     """
     if memory_id < 1:
         return error_response("invalid_argument", "memory_id must be positive", memory_id=memory_id)
@@ -543,16 +621,26 @@ def memoire_reinforce(memory_id: int, agent_output: str, task_succeeded: bool, c
         return error_response("reinforce_failed", str(e), memory_id=memory_id)
 
 
-@mcp.tool()
-def memoire_penalize(memory_ids: List[int], failure_severity: float, ctx: Context, namespace: str = "default", event_id: Optional[str] = None) -> dict:
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
+def memoire_penalize(
+    memory_ids: _MemoryIdsParam,
+    failure_severity: Annotated[float, Field(description=(
+        "Gate in [0.0, 1.0], not a weight: any value above 0 records exactly one failure "
+        "per memory (0.5 counts the same as 1.0) and 0 records nothing. Must be finite."))],
+    ctx: Context,
+    namespace: _NamespaceParam = "default",
+    event_id: Annotated[Optional[str], Field(description=(
+        "Optional idempotency key, at most 256 characters after trimming. Use one id per "
+        "failed outcome so a retry of that outcome is not counted twice, and never reuse "
+        "an id for a different failure. Blank means no key; without one every call "
+        "counts."))] = None,
+) -> dict:
     """
-    Penalize memories that contributed to a failed task outcome.
-    `failure_severity` is a gate in [0.0, 1.0], not a weight: any value above 0 records
-    exactly one failure per memory (0.5 counts the same as 1.0); 0 records nothing.
-    Repeated ids in `memory_ids` count once.
-    `event_id` (optional, at most 256 characters) makes the call idempotent: pass one
-    id per failed outcome and a retry of that same outcome will not count twice.
-    Do not reuse one id across different failures. Without it every call counts.
+    Record one failure for each memory that contributed to a failed task; returns per-memory
+    `outcomes` with trust before and after. Enough failures quarantine a memory (hidden from
+    default recall), and MCP has no tool to undo that. Pass `event_id` so a retry is not
+    counted twice; to give one verdict for a set of memories use memoire_batch_feedback.
     """
     if not memory_ids:
         return error_response("invalid_argument", "memory_ids must not be empty")
@@ -582,16 +670,30 @@ def memoire_penalize(memory_ids: List[int], failure_severity: float, ctx: Contex
         return error_response("penalize_failed", str(e))
 
 
-@mcp.tool()
-def memoire_batch_feedback(memory_ids: List[int], task_succeeded: bool, task_output: str, ctx: Context, namespace: str = "default", event_id: Optional[str] = None) -> dict:
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
+def memoire_batch_feedback(
+    memory_ids: _MemoryIdsParam,
+    task_succeeded: Annotated[bool, Field(description=(
+        "Explicit verdict for the task: true reinforces every memory, false records one "
+        "failure each. Never guess it from task_output."))],
+    task_output: Annotated[str, Field(description=(
+        "Output of the task. Must not be blank when task_succeeded is true; ignored when "
+        "it is false."))],
+    ctx: Context,
+    namespace: _NamespaceParam = "default",
+    event_id: Annotated[Optional[str], Field(description=(
+        "Optional idempotency key for the failure path, at most 256 characters after "
+        "trimming. Use one id per failed outcome so a retry is not counted twice. Ignored "
+        "when task_succeeded is true (reinforcement is deduplicated per server "
+        "session)."))] = None,
+) -> dict:
     """
-    Batch process feedback for a set of memories used in a task.
-    If task_succeeded is True, reinforces the memories. If False, penalizes them
-    (one failure per memory). Repeated ids count once.
-    Explicitly define success. Do NOT guess from task_output.
-    `event_id` (optional, at most 256 characters) applies only to a failed task: pass
-    one id per failed outcome so a retry of it does not count twice. It is ignored when
-    task_succeeded is True (reinforcement is deduplicated per server session).
+    Apply one verdict to a set of memories used in a task: reinforce each if `task_succeeded`
+    is true, otherwise record one failure each (the same as memoire_penalize with severity 1.0).
+    Returns `requested` (after dropping repeated ids) and `reinforced` or `penalized`.
+    A failure verdict can quarantine a memory (hidden from default recall), and MCP has no
+    tool to undo that.
     """
     if not memory_ids:
         return error_response("invalid_argument", "memory_ids must not be empty")
@@ -634,11 +736,20 @@ def memoire_batch_feedback(memory_ids: List[int], task_succeeded: bool, task_out
 
 
 
-@mcp.tool()
-def memoire_recall_explained(query: str, ctx: Context, top_k: int = 5, include_shadow: bool = False, namespace: str = "default") -> dict:
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+def memoire_recall_explained(
+    query: _RecallQueryParam,
+    ctx: Context,
+    top_k: _RecallTopKParam = 5,
+    include_shadow: _IncludeShadowParam = False,
+    namespace: _NamespaceParam = "default",
+) -> dict:
     """
-    Recall memories with attribution signals explaining the ranking.
-    include_shadow has the same meaning as in memoire_recall (operator view with hidden rows).
+    Like memoire_recall, but each result also carries `semantic_score`, `rank_score`,
+    `effective_weight` and human-readable `reasons` for its ranking.
+    It applies the same default filtering and trial cap, updates `last_used_at` on the
+    memories it returns, and adds no `hint` when the result is empty.
     """
     if not query or not query.strip():
         return error_response("invalid_argument", "query must not be empty")
@@ -667,12 +778,25 @@ def memoire_recall_explained(query: str, ctx: Context, top_k: int = 5, include_s
         return error_response("recall_explained_failed", str(e))
 
 
-@mcp.tool()
-def memoire_identify_gaps(queries: List[str], ctx: Context, top_k: int = 3, min_trust: Optional[float] = None, namespace: str = "default") -> dict:
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+def memoire_identify_gaps(
+    queries: Annotated[List[str], Field(description=(
+        "Queries to check. Must not be empty; blank entries are skipped."))],
+    ctx: Context,
+    top_k: Annotated[int, Field(description=(
+        "Memories fetched per query, 1 to 20 (default 3). Values outside that range are "
+        "rejected."))] = 3,
+    min_trust: Annotated[Optional[float], Field(description=(
+        "Trust threshold in [0.0, 1.0]. Omit it to use the engine's hint threshold "
+        "(currently 0.40)."))] = None,
+    namespace: _NamespaceParam = "default",
+) -> dict:
     """
-    Identify queries whose recalled memories are missing or below the trust threshold.
-    `min_trust` defaults to the engine's HINT threshold (0.40), the same bar
-    MemoryPolicy uses to decide whether a memory is worth offering at all.
+    Report the queries that recall no memory (`no_recall`) or whose best trust is below
+    `min_trust` (`low_trust`); returns `gaps` and the `min_trust` used.
+    It runs a normal recall per query, so it updates `last_used_at` on the memories it
+    returns. Use it to find what to store next; use memoire_recall to read memories.
     """
     if not queries:
         return error_response("invalid_argument", "queries must not be empty")
@@ -710,10 +834,20 @@ def memoire_identify_gaps(queries: List[str], ctx: Context, top_k: int = 3, min_
         return error_response("identify_gaps_failed", str(e))
 
 
-@mcp.tool()
-def memoire_namespace_health(ctx: Context, probes: List[str] | None = None, namespace: str = "default") -> dict:
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
+def memoire_namespace_health(
+    ctx: Context,
+    probes: Annotated[List[str] | None, Field(description=(
+        "Optional probe queries used to test recall coverage. Blank entries are skipped. "
+        "Omit them to get the memory count without coverage."))] = None,
+    namespace: _NamespaceParam = "default",
+) -> dict:
     """
-    Summarize namespace recall health and optional probe coverage.
+    Report the namespace's `total_memories` and, when `probes` are given, per-probe hits and
+    best score/trust plus `coverage`: the share of probes whose best trust reaches the engine's
+    hint threshold (null without probes). Probes run normal recalls, so they update
+    `last_used_at`. For just the count use memoire_count; for the database path use memoire_status.
     """
     try:
         hint_threshold = policy_thresholds()[1]
@@ -750,10 +884,18 @@ def memoire_namespace_health(ctx: Context, probes: List[str] | None = None, name
         logger.exception("event=memoire_namespace_health_failed")
         return error_response("namespace_health_failed", str(e))
 
-@mcp.tool()
-def memoire_status(ctx: Context, namespace: str = "default") -> dict:
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, openWorldHint=False))
+def memoire_status(
+    ctx: Context,
+    namespace: _NamespaceParam = "default",
+) -> dict:
     """
-    Report the resolved database path, its size on disk, and the memory count for the namespace.
+    Report the resolved database path, its size on disk, `total_memories` for the namespace,
+    this server's `session_id` and the MEMOIRE_TRIAL_CAP override (`trial_cap`, null when unset).
+    If the resolved path does not exist yet, an empty database is initialized there and
+    `total_memories` is 0, so a zero count can mean a wrong path: check `db_path`.
+    To check the native extension without opening a database use memoire_health.
     """
     db_path = None
     try:
@@ -775,12 +917,14 @@ def memoire_status(ctx: Context, namespace: str = "default") -> dict:
         return error_response("status_failed", str(e), db_path=db_path)
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, openWorldHint=False))
 def memoire_health() -> dict:
     """
-    Verify that the MCP server can import the native Memoire extension, and report
-    whether this server process has loaded the embedding model yet
-    (`model_loaded_in_process`). Never opens a database, loads the model or downloads it.
+    Check that the MCP server can import the native Memoire extension, and report
+    `model_loaded_in_process`: whether this server process has built a memory handle and so
+    loaded the embedding model. It never opens a database, loads the model or downloads it.
+    For the database path and memory counts use memoire_status.
     """
     response = startup_health_check()
     if response["ok"]:
@@ -791,10 +935,21 @@ def memoire_health() -> dict:
     return response
 
 
-@mcp.tool()
-def memoire_resolve_conflicts(memory_id: int, ctx: Context, namespace: str = "default") -> dict:
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
+def memoire_resolve_conflicts(
+    memory_id: Annotated[int, Field(description=(
+        "Id of the memory to check against the other live memories in the namespace: a "
+        "positive integer from memoire_remember or memoire_recall."))],
+    ctx: Context,
+    namespace: _NamespaceParam = "default",
+) -> dict:
     """
-    Explicitly trigger the contradiction resolution logic to 'settle' the database for a given memory.
+    Run contradiction resolution for one memory; a detected conflict can hide one of the two
+    memories from default recall, and MCP has no tool to undo that. It returns `resolved=true`
+    whenever the call completes, even if the id does not exist or the memory has neutral
+    polarity and nothing was checked. This already runs when a memory is stored, so use it only
+    to re-check an existing memory.
     """
     if memory_id < 1:
         return error_response("invalid_argument", "memory_id must be positive", memory_id=memory_id)
@@ -809,10 +964,19 @@ def memoire_resolve_conflicts(memory_id: int, ctx: Context, namespace: str = "de
         return error_response("resolve_conflicts_failed", str(e), memory_id=memory_id)
 
 
-@mcp.tool()
-def memoire_forget(memory_id: int, ctx: Context, namespace: str = "default") -> dict:
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
+def memoire_forget(
+    memory_id: Annotated[int, Field(description=(
+        "Id of the memory to delete: a positive integer from memoire_remember or "
+        "memoire_recall. An id from another namespace is reported as not found."))],
+    ctx: Context,
+    namespace: _NamespaceParam = "default",
+) -> dict:
     """
-    Delete a memory by its id.
+    Permanently delete one memory by id; returns `deleted`, which is false (and nothing
+    changes) if no such id exists in the namespace. Safe to repeat, and there is no undo.
+    To delete every memory in a namespace use memoire_clear (admin tool).
     """
     if memory_id < 1:
         return error_response("invalid_argument", "memory_id must be positive", memory_id=memory_id)
@@ -826,10 +990,16 @@ def memoire_forget(memory_id: int, ctx: Context, namespace: str = "default") -> 
         return error_response("forget_failed", str(e), memory_id=memory_id)
 
 
-@mcp.tool()
-def memoire_count(ctx: Context, namespace: str = "default") -> dict:
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, openWorldHint=False))
+def memoire_count(
+    ctx: Context,
+    namespace: _NamespaceParam = "default",
+) -> dict:
     """
-    Total number of stored memory chunks.
+    Return `total_memories`: the number of stored memory chunks in the namespace, including
+    hidden ones such as quarantined memories (archived rows are not counted).
+    For the database path and size use memoire_status.
     """
     try:
         count = run_memoire(
@@ -840,11 +1010,16 @@ def memoire_count(ctx: Context, namespace: str = "default") -> dict:
         return error_response("count_failed", str(e))
 
 
-@admin_tool
-def memoire_clear(ctx: Context, namespace: str = "default") -> dict:
+@admin_tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
+def memoire_clear(
+    ctx: Context,
+    namespace: _NamespaceParam = "default",
+) -> dict:
     """
-    Erase ALL memories. This cannot be undone.
-    Admin tool: only available when the server runs with MEMOIRE_ENABLE_ADMIN_TOOLS=1.
+    Permanently delete ALL memories in the namespace; returns `cleared=true`. Safe to repeat,
+    and there is no undo. Admin tool: only available when the server runs with
+    MEMOIRE_ENABLE_ADMIN_TOOLS=1. To delete a single memory use memoire_forget.
     """
     try:
         run_memoire(ctx, lambda memoire: memoire.clear(), namespace=namespace)
@@ -854,11 +1029,17 @@ def memoire_clear(ctx: Context, namespace: str = "default") -> dict:
         return error_response("clear_failed", str(e))
 
 
-@mcp.tool()
-def memoire_export(ctx: Context, namespace: str = "default") -> dict:
+@mcp.tool(annotations=ToolAnnotations(
+    readOnlyHint=True, openWorldHint=False))
+def memoire_export(
+    ctx: Context,
+    namespace: _NamespaceParam = "default",
+) -> dict:
     """
-    Export all non-archived memories in the specified namespace.
-    The snapshot is returned under the `snapshot` key; pass that value to memoire_import.
+    Export the namespace's non-archived memories (quarantined ones excluded) as a JSON
+    `snapshot`; it never changes data. Restoring a snapshot with memoire_import requires the
+    server to run with MEMOIRE_ENABLE_ADMIN_TOOLS=1, and import ignores the snapshot's trust
+    metadata.
     """
     try:
         snapshot = run_memoire(ctx, lambda memoire: memoire.export_namespace(), namespace=namespace)
@@ -868,13 +1049,23 @@ def memoire_export(ctx: Context, namespace: str = "default") -> dict:
         return error_response("export_failed", str(e))
 
 
-@admin_tool
-def memoire_import(snapshot: dict, ctx: Context, namespace: str = "default") -> dict:
+@admin_tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
+def memoire_import(
+    snapshot: Annotated[dict, Field(description=(
+        "The `snapshot` value returned by memoire_export: a dict with a `memories` list of "
+        "at most 1000 entries, each with a `content` string (entries without one are "
+        "skipped)."))],
+    ctx: Context,
+    namespace: _NamespaceParam = "default",
+) -> dict:
     """
-    Import a memory snapshot (the `snapshot` value from memoire_export) into the specified namespace.
-    Only each memory's content is used: trust metadata in the snapshot is ignored, so imported
-    memories start as untrusted as freshly remembered ones.
-    Admin tool: only available when the server runs with MEMOIRE_ENABLE_ADMIN_TOOLS=1.
+    Re-store each memory's content from a memoire_export `snapshot` as a new, untrusted
+    memory; returns `imported`, the number of entries that stored at least one new chunk
+    (content already stored is skipped). Every entry is embedded and checked for
+    contradictions, so a conflict can hide one of the two memories from default recall, and
+    MCP has no tool to undo that. Admin tool: only available when the server runs with
+    MEMOIRE_ENABLE_ADMIN_TOOLS=1.
     """
     if not isinstance(snapshot, dict):
         return error_response("invalid_argument", "snapshot must be a dict")
