@@ -495,3 +495,84 @@ class TestPolicyThresholdsComeFromRust:
         assert trust < 0.70
         mem = SimpleNamespace(trust=trust, state="active", content="x")
         assert MemoryPolicy().evaluate([mem])[0].action == "follow"
+
+
+# ─── repeat calls against a file-backed store, across close/reopen ───────────
+
+_REPEAT_TEXT = "Retry transient HTTP 503 responses with exponential backoff and jitter."
+_CONTRADICTING_PAIR = {
+    "memoire_export_version": 1,
+    "namespace": "default",
+    "memories": [
+        {"content": "Always use floating point numbers for money amounts in billing code."},
+        {"content": "Never use floating point numbers for money amounts in billing code."},
+    ],
+}
+
+
+class TestRepeatCallsAcrossReopen:
+    """Pins what MCP annotates as (non-)idempotent, on a real SQLite file.
+
+    `forget` and `clear` are annotated idempotent; `remember` and `import` are not. The
+    default contradiction loser is quarantined (`archived = 0`), so its fingerprint stays
+    live after a reopen and a repeat stores nothing. If an installed NLI model ever archived
+    losers by default, the reopened store would re-insert them and these tests would fail.
+    """
+
+    def test_repeated_remember_stores_nothing_new_across_reopen(self, tmp_path):
+        db = str(tmp_path / "remember_twice.db")
+        with Memoire(db) as first:
+            ids = first.remember_ids(_REPEAT_TEXT)
+            assert ids
+            assert first.remember_ids(_REPEAT_TEXT) == []  # same handle
+            stored = first.count()
+        with Memoire(db) as reopened:
+            assert reopened.remember_ids(_REPEAT_TEXT) == []
+            assert reopened.count() == stored
+
+    def test_repeated_import_of_a_contradicting_pair_does_not_reinsert_across_reopen(
+            self, tmp_path):
+        db = str(tmp_path / "import_twice.db")
+        with Memoire(db) as first:
+            assert first.import_namespace(_CONTRADICTING_PAIR) >= 1
+            stored = first.count()
+            visible = len(first.export_namespace()["memories"])
+            assert first.import_namespace(_CONTRADICTING_PAIR) == 0  # same handle
+        with Memoire(db) as reopened:
+            assert reopened.import_namespace(_CONTRADICTING_PAIR) == 0
+            assert reopened.count() == stored
+            assert len(reopened.export_namespace()["memories"]) == visible
+
+    def test_repeated_forget_is_false_and_changes_nothing_across_reopen(self, tmp_path):
+        db = str(tmp_path / "forget_twice.db")
+        with Memoire(db) as first:
+            (memory_id,) = first.remember_ids(_REPEAT_TEXT)
+            assert first.forget(memory_id) is True
+            assert first.forget(memory_id) is False  # same handle
+            assert first.count() == 0
+        with Memoire(db) as reopened:
+            assert reopened.forget(memory_id) is False
+            assert reopened.count() == 0
+
+    def test_repeated_clear_is_harmless_across_reopen(self, tmp_path):
+        db = str(tmp_path / "clear_twice.db")
+        with Memoire(db) as first:
+            first.remember_ids(_REPEAT_TEXT)
+            first.clear()
+            first.clear()  # already empty
+            assert first.count() == 0
+        with Memoire(db) as reopened:
+            assert reopened.count() == 0
+            reopened.clear()
+            assert reopened.count() == 0
+
+    def test_clear_in_one_namespace_leaves_another_untouched(self, tmp_path):
+        db = str(tmp_path / "clear_scoped.db")
+        with Memoire(db, namespace="a") as a, Memoire(db, namespace="b") as b:
+            a.remember_ids(_REPEAT_TEXT)
+            b.remember_ids(_REPEAT_TEXT)
+            kept = b.count()
+            a.clear()
+            a.clear()
+            assert a.count() == 0
+            assert b.count() == kept
