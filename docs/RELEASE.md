@@ -1,9 +1,9 @@
 # Release Guide
 
-This guide covers technical GitHub releases and the manual publishing steps for PyPI, crates.io
-and the Official MCP Registry. `0.1.0` is already published (see
-[Published Releases](#published-releases)); registries never accept the same version twice, so any
-fix needs a new version.
+This guide covers technical GitHub releases, manually gated PyPI Trusted Publishing in CI, and
+the manual publishing steps for crates.io and the Official MCP Registry. `0.1.0` and `0.1.1` are
+already published (see [Published Releases](#published-releases)); registries never accept the
+same version twice, so any fix needs a new version.
 
 ## Release Contract
 
@@ -115,9 +115,14 @@ On a `v*` tag, `.github/workflows/release.yml`:
 4. installs the built wheels into fresh virtualenvs on all three platforms, with only
    `scripts/` checked out, and runs `scripts/smoke_installed.py` (real embedding, recall,
    MCP health);
-5. creates a **draft** GitHub Release with the artifacts and `SHA256SUMS.txt`.
+5. creates a **draft** GitHub Release with the artifacts and `SHA256SUMS.txt`;
+6. pauses at the protected `pypi` environment (`Required reviewers` + `v*` tag rule) for manual
+   approval before each sequential PyPI OIDC publish job: `publish-pypi-engine` publishes
+   `memoire-engine` first (and waits for PyPI's JSON API), then `publish-pypi-mcp` publishes
+   `memoire-mcp` second via PyPI Trusted Publishing (OIDC + PEP 740 provenance attestations).
 
-It publishes nothing to PyPI, crates.io or the MCP Registry.
+`workflow_dispatch` runs never create a release or publish; `crates.io` and the Official MCP
+Registry remain manual steps.
 
 After any `Cargo.lock` change, regenerate the third-party inventory (needs `cargo`; it uses
 `--all-features` so the optional `pyo3` dependencies are included) and commit both copies:
@@ -127,16 +132,29 @@ python scripts/generate_third_party_notices.py          # rewrite
 python scripts/generate_third_party_notices.py --check  # exit 1 if stale (also verifies licenses)
 ```
 
-## Publishing (manual, only with the owner's explicit go-ahead)
+## Publishing (only with the owner's explicit go-ahead)
 
-Order matters because each later step checks the earlier one:
+Order matters because each later step checks or depends on the earlier one:
 
-1. `memoire-engine` to PyPI (the `memoire-mcp` wheel depends on the `memoire-engine` range in `mcp-server/pyproject.toml`, currently `>=0.1.1,<0.2.0`).
-2. `memoire-mcp` to PyPI. Its README must contain `mcp-name: io.github.tazwaryayyyy/memoire-mcp`.
-3. MCP Registry: from `mcp-server/`, `mcp-publisher validate`, then `mcp-publisher login github`
-   and `mcp-publisher publish`. The registry only accepts a `server.json` whose package version is
-   already on PyPI.
-4. `memoire-engine` to crates.io (`cargo publish --dry-run --locked` first).
+1. **PyPI (`memoire-engine`, then `memoire-mcp`) — manually gated CI (`publish-pypi-engine`, `publish-pypi-mcp`)**:
+   A `v*` tag triggers `.github/workflows/release.yml`, which builds, smoke-tests, creates the draft
+   GitHub Release, and pauses at the protected `pypi` environment (`Required reviewers` + `v*` tag
+   rule) before each sequential PyPI publish job. After manual approval in GitHub Actions,
+   `publish-pypi-engine` publishes the three `memoire-engine` wheels via PyPI Trusted Publishing
+   (OIDC + PEP 740 provenance attestations) and waits for
+   `https://pypi.org/pypi/memoire-engine/<version>/json` to return HTTP 200; once approved,
+   `publish-pypi-mcp` then publishes the `memoire-mcp` wheel and sdist (which depend on the
+   `memoire-engine` range in `mcp-server/pyproject.toml`, currently `>=0.1.1,<0.2.0`, and require
+   `mcp-name: io.github.tazwaryayyyy/memoire-mcp` in the README).
+2. **crates.io (manual)**: publish `memoire-engine` (`cargo publish --dry-run --locked` first,
+   then `cargo publish --locked`).
+3. **Official MCP Registry (manual)**: from `mcp-server/`, `mcp-publisher validate`, then
+   `mcp-publisher login github` and `mcp-publisher publish`. The registry only accepts a
+   `server.json` whose package version is already on PyPI.
+4. **Clean-room verification**: verify the live packages in clean environments (e.g.,
+   `uvx --refresh memoire-mcp==X.Y.Z --warmup` and `cargo add memoire-engine@X.Y.Z && cargo check`).
+5. **GitHub Release publishing**: review the draft GitHub Release created by `release.yml` (assets
+   and `SHA256SUMS.txt`) and publish it.
 
 `memoire-engine` and `memoire-mcp` on PyPI, `memoire-engine` on crates.io and the MCP Registry name
 are already registered to this project, so each new release needs a new version in all three
