@@ -1,4 +1,9 @@
-PRAGMA user_version = 2;
+-- v2: trust-variance columns and prototype checkpoints.
+--
+-- `Store::init_schema` runs this inside its startup `BEGIN IMMEDIATE` transaction, and
+-- only when the four columns below are missing (`ALTER TABLE ADD COLUMN` is not
+-- idempotent). `ensure_quality_columns` normally adds them first, so this file is a
+-- fallback. The version marker is last so that a partial run is never recorded as done.
 
 ALTER TABLE memories ADD COLUMN trust_variance          REAL    NOT NULL DEFAULT 0.0;
 ALTER TABLE memories ADD COLUMN trust_samples           INTEGER NOT NULL DEFAULT 0;
@@ -14,3 +19,5 @@ CREATE TABLE IF NOT EXISTS prototype_checkpoints (
     consequence_centroid     BLOB    NOT NULL,
     reusability_centroid     BLOB    NOT NULL
 );
+
+PRAGMA user_version = 2;

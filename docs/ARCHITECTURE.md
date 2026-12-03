@@ -536,7 +536,7 @@ cargo build --target wasm32-unknown-unknown --no-default-features --features was
 
 ## Background Maintenance Scheduler (Component 6)
 
-Memoire includes an asynchronous background maintenance scheduler that cleans up, updates indices (HNSW), and handles other routine tasks. 
+Memoire includes an asynchronous background maintenance scheduler that cleans up and handles other routine tasks. It does not rebuild the HNSW index itself: `maintenance_pass` archives superseded rows and deletes aged ones, and removing a row from the embedding cache sets `hnsw_dirty`, so the index is rebuilt lazily by the next HNSW-backed search.
 - **Scheduler Actions**: Runs `Store::maintenance_pass()` automatically.
 - **Triggers**: Supports both time-based (e.g. run every `interval_secs` seconds) and count-based triggers (e.g. run when insertion counter reaches `threshold` inserts).
 - **Wiring**: `Memoire::start_background_maintenance` starts the watchers in `src/background.rs`: the interval scheduler (`spawn_maintenance_scheduler`), the insert-count watcher (`spawn_count_watcher`) and a reinforcement watcher that triggers `recompute_prototypes` every 100 reinforcements. It uses the ambient Tokio runtime if one exists, otherwise a private one-worker runtime. `Drop for Memoire` aborts every watcher handle and shuts down the owned runtime if there is one.
