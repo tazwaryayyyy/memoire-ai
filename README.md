@@ -344,11 +344,11 @@ Run after each `remember()` for each new chunk, against live `trial`/`active` an
 
 Caveats: the lexical fallback is a keyword heuristic and will produce false positives and
 false negatives. If the new memory's polarity is neutral the check is skipped entirely, so an NLI
-model never sees that pair. Terms are matched on whitespace-delimited tokens, so one followed
-by punctuation (`disabled.`) is not matched. The winner rule compares the incoming memory's
-ingest importance (a centroid score, often well below 0.50 with MiniLM) with that threshold,
-so the existing memory usually wins. There is no automated test against a real NLI model in
-this repository.
+model never sees that pair. Terms are matched as whole tokens after lowercasing and stripping
+punctuation around each token, so `disabled.` matches; multi-word terms such as `do not` must
+match a whole run of tokens, so `do nothing` does not. The winner is decided by feedback
+evidence (rule 3 above), not by ingest importance. There is no automated test against a real
+NLI model in this repository.
 
 ```rust
 use memoire::quality::{ContradictionMode, ScoringConfig};
@@ -434,9 +434,10 @@ the engine's default recall returns only live (`trial` / `active`) rows, and
 `probationary` and `quarantined` rows and skips the trial cap (an operator view). Results
 carry `exposure` (`follow` / `hint` / `trial` / `hidden`); `memoire_remember` returns
 `memory_ids`. Feedback tools pass a per-process session id (`session_id` in
-`memoire_status`), so the engine refuses to reinforce a memory twice in a row from the same
-server process. The engine only compares against the *most recent* reinforcing session, so
-this is not a per-(memory, session) vote count across interleaved sessions.
+`memoire_status`), so the engine counts at most one reinforcement per memory per server
+process. Each (memory, `session_id`) pair is recorded durably in `feedback_events`
+(`user_version` 4), so a repeat is refused even after other sessions have reinforced the same
+memory in between. A missing or blank session id is never deduplicated.
 
 `MEMOIRE_TRIAL_CAP` (non-negative integer; an invalid value stops the server with exit
 code `2`) overrides the engine's `trial_cap`. The engine default is `1`: with no feedback
@@ -566,14 +567,15 @@ cargo check --target wasm32-unknown-unknown --no-default-features --features was
 ```
 
 What GitHub Actions (`.github/workflows/ci.yml`) is **configured to run**, on pushes to
-`main` and `fix/p0-stabilization`, on pull requests targeting `main`, and on manual dispatch.
+`main`, on pull requests targeting `main`, and on manual dispatch.
 This describes the workflow file, not a pass status; check the Actions tab for the latest run:
 
 - Rust, on ubuntu / macOS / windows: `cargo fmt --check`, `clippy -D warnings`,
   `cargo package --list`, debug and release builds, `cargo test --lib`,
   `cargo test --bins` (CLI and `memoire-server` tests), `cargo test --test
   integration_test`, `--test oracle --test import_security --test feedback_errors
-  --test ort_smoke --test ffi_header_parity --test namespace_feedback`, and doc-tests.
+  --test ort_smoke --test ffi_header_parity --test namespace_feedback --test lifecycle`, and
+  doc-tests.
 - Ubuntu: `cargo package --locked` (builds the packaged crate; uploads nothing) and a check
   that the packaged file list contains the migrations, header, license and notices.
 - Ubuntu: release shared-library build plus exported-symbol check.

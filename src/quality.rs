@@ -430,29 +430,29 @@ fn lexicon_text(text: &str) -> String {
         .join(" ")
 }
 
+/// True when `term` occurs in `words` as a whole run of tokens. `words` are the
+/// whitespace-split tokens of [`lexicon_text`] output, so a multi-word term such as
+/// `"do not"` matches `"we do not ship"` but not `"do nothing"`, `"should notify"` or
+/// `"undo not"`, which merely contain it as a substring. Single-word terms match exactly
+/// as the per-word equality check they replace did.
+fn contains_term(words: &[&str], term: &str) -> bool {
+    let n = term.split(' ').count();
+    words
+        .windows(n)
+        .any(|w| w.iter().copied().eq(term.split(' ')))
+}
+
 /// Count negation tokens present in one text but absent in the other.
 /// High values indicate one text strongly negates what the other asserts.
 fn negation_asymmetry(a: &str, b: &str) -> usize {
     let na = lexicon_text(a);
     let nb = lexicon_text(b);
-    let in_a = |t: &&str| -> bool {
-        if t.contains(' ') {
-            na.contains(*t)
-        } else {
-            na.split_whitespace().any(|w| w == *t)
-        }
-    };
-    let in_b = |t: &&str| -> bool {
-        if t.contains(' ') {
-            nb.contains(*t)
-        } else {
-            nb.split_whitespace().any(|w| w == *t)
-        }
-    };
+    let words_a: Vec<&str> = na.split_whitespace().collect();
+    let words_b: Vec<&str> = nb.split_whitespace().collect();
     NEGATIVE_TERMS
         .iter()
         .chain(PLAIN_NEGATIONS.iter())
-        .filter(|t| in_a(t) != in_b(t))
+        .filter(|t| contains_term(&words_a, t) != contains_term(&words_b, t))
         .count()
 }
 
@@ -709,26 +709,14 @@ pub fn detect_polarity(text: &str) -> Polarity {
         "migrated",
     ];
 
-    // Check multi-word tokens against the full normalised text (handles "do not", "must not").
+    // Multi-word terms ("do not", "must not") must match a whole run of tokens.
     let neg_hits = NEGATIVE_TERMS
         .iter()
-        .filter(|&&t| {
-            if t.contains(' ') {
-                norm.contains(t)
-            } else {
-                words.contains(&t)
-            }
-        })
+        .filter(|&&t| contains_term(&words, t))
         .count();
     let aff_hits = AFFIRMATIVE
         .iter()
-        .filter(|&&t| {
-            if t.contains(' ') {
-                norm.contains(t)
-            } else {
-                words.contains(&t)
-            }
-        })
+        .filter(|&&t| contains_term(&words, t))
         .count();
 
     if neg_hits > aff_hits {
@@ -2034,5 +2022,47 @@ mod tests {
         );
         // `check` is unchanged.
         assert_eq!(model.check(a, b, &emb, &emb, 0.80), NliLabel::Contradiction);
+    }
+
+    #[test]
+    fn multi_word_terms_match_whole_tokens_not_substrings() {
+        // "do not" / "should not" / "must not" are substrings of these, but not token runs.
+        assert_eq!(detect_polarity("we do nothing here"), Polarity::Neutral);
+        assert_eq!(
+            detect_polarity("you should notify the owner"),
+            Polarity::Neutral
+        );
+        assert_eq!(
+            detect_polarity("you must note the change"),
+            Polarity::Neutral
+        );
+        assert_eq!(negation_asymmetry("we do nothing", "we do it"), 0);
+        assert_eq!(negation_asymmetry("should notify", "should deploy"), 0);
+        assert_eq!(negation_asymmetry("must note", "must record"), 0);
+
+        // Real multi-word negatives still match, including punctuation and case.
+        assert_eq!(
+            detect_polarity("we do not ship on fridays"),
+            Polarity::Negative
+        );
+        assert_eq!(detect_polarity("Do not."), Polarity::Negative);
+        assert_eq!(
+            detect_polarity("You MUST NOT, under any circumstances, deploy"),
+            Polarity::Negative
+        );
+        assert_eq!(detect_polarity("we should not retry"), Polarity::Negative);
+        assert_eq!(
+            detect_polarity("TLS verification disabled."),
+            Polarity::Negative
+        );
+        assert!(negation_asymmetry("we do not ship", "we ship") >= 1);
+    }
+
+    #[test]
+    fn lexical_label_ignores_do_nothing_as_negation() {
+        assert_eq!(
+            NliChecker::lexical_label("always enable TLS", "we do nothing about TLS"),
+            NliLabel::Neutral
+        );
     }
 }

@@ -1,96 +1,132 @@
 #!/usr/bin/env python3
 """
-Pre-download the all-MiniLM-L6-v2 embedding model for offline/airgapped use.
+Fallback downloader for Memoire's embedding model (offline / air-gapped setup).
 
-By default, fastembed downloads the model on first use and caches it at:
-  Linux/macOS:  ~/.cache/huggingface/hub/
-  Windows:      %USERPROFILE%\.cache\huggingface\hub\
+Prefer the built-in warm-ups. They use the exact code path the engine uses at runtime:
 
-This script downloads it explicitly so you can transfer the cache to
-a machine without internet access.
+    memoire-mcp --warmup          (MCP server)
+    memoire-cli cache-models      (Rust CLI)
+
+Use this script only on a machine that can run neither. It needs `huggingface_hub`
+(it offers to install it) and downloads only the five files the engine reads from
+`Qdrant/all-MiniLM-L6-v2-onnx`.
+
+Cache directory (matches fastembed 5.13.2 as used by Memoire):
+
+    --cache-dir  >  $HF_HOME  >  $FASTEMBED_CACHE_DIR  >  ./.fastembed_cache
+
+The directory is used as-is, with NO `hub/` level: the model lands in
+`<cache>/models--Qdrant--all-MiniLM-L6-v2-onnx/`. Copy the whole `<cache>` directory to the
+offline machine and point `FASTEMBED_CACHE_DIR` (or `HF_HOME`, which wins if set) at it.
 
 Usage:
-    python scripts/download_model.py
     python scripts/download_model.py --cache-dir /opt/models
-
-Then on the offline machine:
-    export HF_HOME=/opt/models
-    # Now Memoire will find the model without network access.
+    python scripts/download_model.py --cache-dir /opt/models --verify   # no network
 """
 
 import argparse
 import os
+import subprocess
 import sys
 from pathlib import Path
 
+MODEL_REPO = "Qdrant/all-MiniLM-L6-v2-onnx"
 
-def main():
-    parser = argparse.ArgumentParser(description="Pre-download Memoire embedding model.")
+# The files fastembed 5.13.2 reads for AllMiniLML6V2.
+REQUIRED_FILES = (
+    "model.onnx",
+    "tokenizer.json",
+    "config.json",
+    "special_tokens_map.json",
+    "tokenizer_config.json",
+)
+
+
+def resolve_cache_dir(explicit=None):
+    """Mirror the engine's precedence. Blank environment values count as unset."""
+    for candidate in (explicit, os.environ.get("HF_HOME"), os.environ.get("FASTEMBED_CACHE_DIR")):
+        if candidate and candidate.strip():
+            return Path(candidate.strip())
+    return Path(".fastembed_cache")
+
+
+def repo_dir(cache_dir, model):
+    return cache_dir / ("models--" + model.replace("/", "--"))
+
+
+def verify(cache_dir, model):
+    """Return a list of problems; an empty list means the cache is complete."""
+    root = repo_dir(cache_dir, model)
+    if not root.is_dir():
+        return [f"{root} does not exist"]
+    ref = root / "refs" / "main"
+    if not ref.is_file():
+        return [f"{ref} is missing (the engine resolves the snapshot through refs/main)"]
+    sha = ref.read_text(encoding="utf-8").strip()
+    snapshot = root / "snapshots" / sha
+    if not sha or not snapshot.is_dir():
+        return [f"snapshot directory for revision '{sha}' is missing under {root / 'snapshots'}"]
+    # Path.exists() follows symlinks, so a dangling blob link counts as missing.
+    return [f"missing {snapshot / name}" for name in REQUIRED_FILES if not (snapshot / name).exists()]
+
+
+def ensure_huggingface_hub():
+    try:
+        import huggingface_hub  # noqa: F401
+    except ImportError:
+        print("huggingface_hub is not installed; installing it with pip...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "huggingface_hub"])
+
+
+def download(cache_dir, model):
+    ensure_huggingface_hub()
+    from huggingface_hub import snapshot_download
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_download(repo_id=model, cache_dir=str(cache_dir), allow_patterns=list(REQUIRED_FILES))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Fallback downloader for Memoire's embedding model. "
+        "Prefer `memoire-mcp --warmup` or `memoire-cli cache-models`."
+    )
     parser.add_argument(
         "--cache-dir",
         default=None,
-        help="Override cache directory (default: ~/.cache/huggingface)",
+        help="Cache directory (default: $HF_HOME, else $FASTEMBED_CACHE_DIR, else ./.fastembed_cache)",
     )
     parser.add_argument(
         "--model",
-        default="sentence-transformers/all-MiniLM-L6-v2",
-        help="HuggingFace model ID to download",
+        default=MODEL_REPO,
+        help=f"HuggingFace repo to download (default: {MODEL_REPO}, the only model Memoire uses)",
     )
     parser.add_argument(
         "--verify",
         action="store_true",
         help="Only verify the model is cached, don't download",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    if args.cache_dir:
-        os.environ["HF_HOME"] = args.cache_dir
-        print(f"Using cache dir: {args.cache_dir}")
+    cache_dir = resolve_cache_dir(args.cache_dir)
+    print(f"Cache dir: {cache_dir}")
 
-    # Determine where the cache actually is
-    hf_home = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
-    hub_dir = hf_home / "hub"
-    model_slug = args.model.replace("/", "--")
-    expected = hub_dir / f"models--{model_slug}"
+    if not args.verify:
+        print(f"Downloading {args.model} ...")
+        download(cache_dir, args.model)
 
-    if args.verify:
-        if expected.exists():
-            print(f"✓ Model is cached at: {expected}")
-            sys.exit(0)
-        else:
-            print(f"✗ Model NOT found at: {expected}")
-            print(f"  Run without --verify to download it.")
-            sys.exit(1)
+    problems = verify(cache_dir, args.model)
+    if problems:
+        print("Model cache is NOT ready:")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 1
 
-    try:
-        from huggingface_hub import snapshot_download
-    except ImportError:
-        print("huggingface_hub not installed. Installing...")
-        os.system(f"{sys.executable} -m pip install huggingface_hub -q")
-        from huggingface_hub import snapshot_download
-
-    print(f"Downloading {args.model}...")
-    print(f"Cache directory: {hf_home}")
-    print()
-
-    path = snapshot_download(
-        repo_id=args.model,
-        cache_dir=str(hub_dir),
-        ignore_patterns=["*.msgpack", "flax_model*", "tf_model*", "rust_model*"],
-    )
-
-    size_bytes = sum(f.stat().st_size for f in Path(path).rglob("*") if f.is_file())
-    size_mb = size_bytes / (1024 * 1024)
-
-    print()
-    print(f"✓ Downloaded to: {path}")
-    print(f"  Total size: {size_mb:.1f} MB")
-    print()
-    print("To use on an offline machine:")
-    print(f"  1. Copy {hf_home} to the offline machine")
-    print(f"  2. Set:  export HF_HOME={hf_home}")
-    print(f"  3. Run Memoire — it will use the cached model.")
+    print(f"OK: model is cached at {repo_dir(cache_dir, args.model)}")
+    print(f"On the offline machine, set FASTEMBED_CACHE_DIR={cache_dir.resolve()}")
+    print("(HF_HOME takes precedence over FASTEMBED_CACHE_DIR if it is set.)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

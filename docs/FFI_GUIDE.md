@@ -25,19 +25,32 @@ import ctypes, json, sys
 
 lib = ctypes.CDLL("target/release/libmemoire.so")  # adjust path/extension
 
-# Declare signatures
+# Declare signatures.
+# Functions that return `char*` are declared `c_void_p`, NOT `c_char_p`: ctypes turns a
+# `c_char_p` result into a Python `bytes` copy and loses the original pointer, which
+# memoire_free_string needs.
 lib.memoire_new.argtypes      = [ctypes.c_char_p];  lib.memoire_new.restype       = ctypes.c_void_p
 lib.memoire_new_ns.argtypes   = [ctypes.c_char_p, ctypes.c_char_p]; lib.memoire_new_ns.restype = ctypes.c_void_p
 lib.memoire_free.argtypes     = [ctypes.c_void_p];  lib.memoire_free.restype      = None
 lib.memoire_remember.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 lib.memoire_remember.restype  = ctypes.c_int
 lib.memoire_recall.argtypes   = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-lib.memoire_recall.restype    = ctypes.c_char_p
-lib.memoire_free_string.argtypes = [ctypes.c_char_p]; lib.memoire_free_string.restype = None
+lib.memoire_recall.restype    = ctypes.c_void_p
+lib.memoire_free_string.argtypes = [ctypes.c_void_p]; lib.memoire_free_string.restype = None
 lib.memoire_reinforce_if_used.argtypes = [ctypes.c_void_p, ctypes.c_longlong, ctypes.c_char_p, ctypes.c_bool]
 lib.memoire_reinforce_if_used.restype  = ctypes.c_int
-lib.memoire_penalize_if_used.argtypes  = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_float]
-lib.memoire_penalize_if_used.restype   = ctypes.c_int
+lib.memoire_penalize_if_used.argtypes  = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_longlong),
+                                          ctypes.c_int, ctypes.c_float]
+lib.memoire_penalize_if_used.restype   = ctypes.c_void_p   # JSON char*, NULL on error
+
+def take_json(ptr):
+    """Copy a `char*` JSON result into Python and always free it."""
+    if not ptr:
+        return None
+    try:
+        return json.loads(ctypes.string_at(ptr).decode("utf-8"))
+    finally:
+        lib.memoire_free_string(ptr)        # <- MUST free
 
 # Default namespace
 h = lib.memoire_new(b"agent.db")
@@ -47,13 +60,16 @@ h_ns = lib.memoire_new_ns(b"shared.db", b"billing-agent")
 
 lib.memoire_remember(h, b"Fixed the auth bug today")
 
-raw = lib.memoire_recall(h, b"authentication", 3)
-results = json.loads(raw.decode())
-lib.memoire_free_string(raw)        # ← MUST free
+results = take_json(lib.memoire_recall(h, b"authentication", 3)) or []
 
 for r in results:
     print(f"[{r['score']:.3f}] {r['content']}")
     lib.memoire_reinforce_if_used(h, r['id'], b"fixed with Decimal", True)
+
+# Penalize memories that contributed to a failed task. Takes an int64 array and returns
+# a JSON array of outcomes (id, trust_before, trust_after, uncertainty_after).
+failed = (ctypes.c_longlong * 2)(12, 15)
+outcomes = take_json(lib.memoire_penalize_if_used(h, failed, 2, 1.0))
 
 lib.memoire_free(h)
 lib.memoire_free(h_ns)
@@ -84,6 +100,7 @@ const ref  = require("ref-napi");
 
 const voidPtr = ref.refType(ref.types.void);
 const charPtr = ref.refType(ref.types.char);
+const int64Ptr = ref.refType(ref.types.int64);
 
 const lib = ffi.Library("target/release/libmemoire", {
   memoire_new:                [voidPtr,  ["string"]],
@@ -94,7 +111,7 @@ const lib = ffi.Library("target/release/libmemoire", {
   memoire_free_string:        ["void",   [charPtr]],
   memoire_count:              ["int64",  [voidPtr]],
   memoire_reinforce_if_used:  ["int",    [voidPtr, "int64", "string", "bool"]],
-  memoire_penalize_if_used:   ["int",    [voidPtr, "string", "float"]],
+  memoire_penalize_if_used:   [charPtr,  [voidPtr, int64Ptr, "int", "float"]],  // JSON, free it
 });
 
 const h = lib.memoire_new("agent.db");
@@ -196,7 +213,7 @@ module Memoire
   extern 'void  memoire_free_string(char*)'
   extern 'long long memoire_count(void*)'
   extern 'int   memoire_reinforce_if_used(void*, long long, const char*, int)'
-  extern 'int   memoire_penalize_if_used(void*, const char*, float)'
+  extern 'char* memoire_penalize_if_used(void*, const long long*, int, float)'
 end
 
 h = Memoire.memoire_new("agent.db")
@@ -236,9 +253,18 @@ int main(void) {
     }
 
     /* Reinforce a specific memory id (e.g., 42) */
-    memoire_reinforce_if_used(h, 42, "fixed with Decimal", true);
+    memoire_reinforce_if_used(h, 42, "fixed with Decimal", 1);
 
-    printf("total chunks: %lld\n", memoire_count(h));
+    /* Penalize memories that contributed to a failed task. Returns a JSON array
+       of outcomes, or NULL on error; MUST be freed with memoire_free_string. */
+    int64_t failed[] = {12, 15};
+    char* outcomes = memoire_penalize_if_used(h, failed, 2, 1.0f);
+    if (outcomes) {
+        printf("%s\n", outcomes);
+        memoire_free_string(outcomes);
+    }
+
+    printf("total chunks: %lld\n", (long long)memoire_count(h));
     memoire_free(h);
     memoire_free(h_ns);
     return 0;
@@ -275,7 +301,7 @@ class Memoire {
     [DllImport(Lib)] static extern void   memoire_free_string(IntPtr s);
     [DllImport(Lib)] static extern long   memoire_count(IntPtr h);
     [DllImport(Lib)] static extern int    memoire_reinforce_if_used(IntPtr h, long id, string output, bool success);
-    [DllImport(Lib)] static extern int    memoire_penalize_if_used(IntPtr h, string ids_json, float severity);
+    [DllImport(Lib)] static extern IntPtr memoire_penalize_if_used(IntPtr h, long[] ids, int idsLen, float severity);  // JSON; free with memoire_free_string
 
     static void Main() {
         var h = memoire_new("agent.db");
@@ -310,7 +336,7 @@ class Memoire {
 | `memoire_count` | `int64` | nothing |
 | `memoire_clear` | `int` (status) | nothing |
 | `memoire_reinforce_if_used` | `int` (status) | nothing |
-| `memoire_penalize_if_used` | `int` (status) | nothing |
-| `memoire_resolve_contradictions` | `int` (archived count) | nothing |
+| `memoire_penalize_if_used` | `char*` JSON array of outcomes, or `NULL` on error | `memoire_free_string(ptr)` |
+| `memoire_resolve_contradictions` | `int` (`0` = success, `-1` = error; no archived count) | nothing |
 
 **Never** pass the JSON string pointer to the system `free()` or your language runtime's allocator — it must go through `memoire_free_string` which routes it back to Rust's allocator.

@@ -1,6 +1,6 @@
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 
 use std::collections::{HashMap, HashSet};
@@ -212,6 +212,11 @@ pub const NEAR_DUPLICATE_COSINE: f32 = 0.92;
 /// considered satisfied without lexical overlap.
 const COSINE_ATTRIBUTION_THRESHOLD: f32 = 0.75;
 
+// Indexes on columns that older databases lack (`claim_key`, `store_state`, `archived`,
+// `superseded_by`, `namespace`) are NOT created here: on a pre-v2 table this batch runs
+// before `ensure_quality_columns` has added those columns, and the `CREATE INDEX` would
+// fail. `ensure_quality_columns` creates them once the columns exist, for new and old
+// databases alike.
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS memories (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -247,12 +252,6 @@ const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS idx_memories_created_at
         ON memories (created_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_memories_claim_key
-        ON memories (claim_key);
-    CREATE INDEX IF NOT EXISTS idx_memories_store_state
-        ON memories (store_state, archived, superseded_by);
-    CREATE INDEX IF NOT EXISTS idx_memories_namespace
-        ON memories (namespace, archived, superseded_by);
 ";
 
 pub fn vec_to_blob(v: &[f32]) -> Vec<u8> {
@@ -556,7 +555,29 @@ impl Store {
         self.inner.read().map_err(|_| MemoireError::LockPoisoned)
     }
 
-    fn prepare_search_cache(&self, conn: &Connection) -> Result<bool> {
+    /// Load the in-memory embedding cache (embeddings, hidden and verified sets) if it has
+    /// not been loaded yet. Never builds the HNSW index, so callers that only scan the
+    /// cache (`max_similarity`, `corroborate_shadow`, `search_plain`) cannot trigger the
+    /// rebuild that `hnsw_dirty` forces after every insert.
+    ///
+    /// Returns `false` when the namespace has no cached embeddings.
+    fn ensure_embedding_cache(&self, conn: &Connection) -> Result<bool> {
+        {
+            let inner = self.read_lock()?;
+            if inner.embedding_cache_loaded {
+                return Ok(!inner.embedding_cache.is_empty());
+            }
+        }
+        let mut inner = self.write_lock()?;
+        let ns = self.namespace.clone();
+        inner.ensure_embedding_cache(conn, &ns)?;
+        Ok(!inner.embedding_cache.is_empty())
+    }
+
+    /// [`Store::ensure_embedding_cache`] plus a (re)built HNSW index when the cache is at
+    /// or above `hnsw_threshold` and the index is missing or dirty. Only the HNSW-backed
+    /// `search_filtered` needs this.
+    fn prepare_hnsw(&self, conn: &Connection) -> Result<bool> {
         {
             let inner = self.read_lock()?;
             if inner.embedding_cache_loaded {
@@ -587,12 +608,65 @@ impl Store {
 
     fn pooled_file_manager(path: &str) -> SqliteConnectionManager {
         SqliteConnectionManager::file(path).with_init(|conn| {
+            // `busy_timeout` first, so the WAL switch waits for a competing opener instead of
+            // failing at once. `journal_mode=WAL` cannot run inside a transaction, so it
+            // stays here rather than in the startup transaction of `init_schema`.
             conn.execute_batch(
-                "PRAGMA journal_mode=WAL;
-                 PRAGMA busy_timeout=5000;
+                "PRAGMA busy_timeout=5000;
+                 PRAGMA journal_mode=WAL;
                  PRAGMA foreign_keys=ON;",
             )
         })
+    }
+
+    /// Create or upgrade the schema on a freshly opened connection.
+    ///
+    /// Phase 1 -- `SCHEMA`, `ensure_quality_columns` and the v2 step -- runs in one
+    /// `BEGIN IMMEDIATE` transaction. Openers of the same file are serialized, the
+    /// `user_version` read happens under the write lock (a second opener sees the first
+    /// one's result instead of repeating it), and a failure rolls back every column,
+    /// index and table instead of leaving a half-upgraded file. `PRAGMA journal_mode=WAL`
+    /// cannot run inside a transaction, so it stays in `pooled_file_manager`.
+    ///
+    /// Phase 2 -- v3 and v4 -- is deliberately outside that transaction:
+    /// `migrations/v3.sql` and `migrations/v4.sql` already carry their own
+    /// `BEGIN IMMEDIATE ... COMMIT`, and SQLite does not nest transactions.
+    fn init_schema(conn: &Connection) -> Result<()> {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(SCHEMA)?;
+        Self::ensure_quality_columns(&tx)?;
+        let current_version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if current_version < 2 {
+            let needs_v2_columns = !Self::memories_has_columns(
+                &tx,
+                &[
+                    "trust_variance",
+                    "trust_samples",
+                    "trust_last_session_id",
+                    "ingestion_driver",
+                ],
+            )?;
+            if needs_v2_columns {
+                tx.execute_batch(include_str!("../migrations/v2.sql"))?;
+            } else {
+                tx.execute_batch("PRAGMA user_version = 2;")?;
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS prototype_checkpoints (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        namespace TEXT NOT NULL DEFAULT 'default',
+                        created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                        reinforcements_at_update INTEGER NOT NULL,
+                        actionability_centroid BLOB NOT NULL,
+                        consequence_centroid BLOB NOT NULL,
+                        reusability_centroid BLOB NOT NULL
+                    );",
+                )?;
+            }
+        }
+        tx.commit()?;
+        Self::migrate_to_v3(conn)?;
+        Self::migrate_to_v4(conn)?;
+        Ok(())
     }
 
     fn pooled_memory_manager() -> SqliteConnectionManager {
@@ -642,38 +716,7 @@ impl Store {
             }
         }
 
-        conn.execute_batch(SCHEMA)?;
-        Self::ensure_quality_columns(&conn)?;
-        let current_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if current_version < 2 {
-            let needs_v2_columns = !Self::memories_has_columns(
-                &conn,
-                &[
-                    "trust_variance",
-                    "trust_samples",
-                    "trust_last_session_id",
-                    "ingestion_driver",
-                ],
-            )?;
-            if needs_v2_columns {
-                conn.execute_batch(include_str!("../migrations/v2.sql"))?;
-            } else {
-                conn.execute_batch("PRAGMA user_version = 2;")?;
-                conn.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS prototype_checkpoints (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        namespace TEXT NOT NULL DEFAULT 'default',
-                        created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
-                        reinforcements_at_update INTEGER NOT NULL,
-                        actionability_centroid BLOB NOT NULL,
-                        consequence_centroid BLOB NOT NULL,
-                        reusability_centroid BLOB NOT NULL
-                    );",
-                )?;
-            }
-        }
-        Self::migrate_to_v3(&conn)?;
-        Self::migrate_to_v4(&conn)?;
+        Self::init_schema(&conn)?;
         let fingerprints = load_fingerprints_from_db(&conn, namespace)?;
         log::debug!(
             "SQLite store opened at {path} ns={namespace}; {} fingerprints loaded (embeddings deferred)",
@@ -712,38 +755,7 @@ impl Store {
         let manager = Self::pooled_memory_manager();
         let pool = Pool::builder().max_size(1).build(manager)?;
         let conn = pool.get()?;
-        conn.execute_batch(SCHEMA)?;
-        Self::ensure_quality_columns(&conn)?;
-        let current_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if current_version < 2 {
-            let needs_v2_columns = !Self::memories_has_columns(
-                &conn,
-                &[
-                    "trust_variance",
-                    "trust_samples",
-                    "trust_last_session_id",
-                    "ingestion_driver",
-                ],
-            )?;
-            if needs_v2_columns {
-                conn.execute_batch(include_str!("../migrations/v2.sql"))?;
-            } else {
-                conn.execute_batch("PRAGMA user_version = 2;")?;
-                conn.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS prototype_checkpoints (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        namespace TEXT NOT NULL DEFAULT 'default',
-                        created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
-                        reinforcements_at_update INTEGER NOT NULL,
-                        actionability_centroid BLOB NOT NULL,
-                        consequence_centroid BLOB NOT NULL,
-                        reusability_centroid BLOB NOT NULL
-                    );",
-                )?;
-            }
-        }
-        Self::migrate_to_v3(&conn)?;
-        Self::migrate_to_v4(&conn)?;
+        Self::init_schema(&conn)?;
         drop(conn);
         Ok(Self {
             pool,
@@ -1195,7 +1207,7 @@ impl Store {
 
     pub fn max_similarity(&self, query_vec: &[f32]) -> Result<f32> {
         let conn = self.pool.get()?;
-        if !self.prepare_search_cache(&conn)? {
+        if !self.ensure_embedding_cache(&conn)? {
             return Ok(0.0);
         }
         let inner = self.read_lock()?;
@@ -1245,7 +1257,7 @@ impl Store {
         }
 
         let conn = self.pool.get()?;
-        if !self.prepare_search_cache(&conn)? {
+        if !self.prepare_hnsw(&conn)? {
             return Ok(vec![]);
         }
 
@@ -1439,7 +1451,7 @@ impl Store {
     ) -> Result<Option<i64>> {
         let chosen = {
             let conn = self.pool.get()?;
-            if !self.prepare_search_cache(&conn)? {
+            if !self.ensure_embedding_cache(&conn)? {
                 return Ok(None);
             }
             let mut near: Vec<(i64, f32, Vec<f32>)> = {
@@ -1544,7 +1556,7 @@ impl Store {
             return Ok(vec![]);
         }
         let conn = self.pool.get()?;
-        if !self.prepare_search_cache(&conn)? {
+        if !self.ensure_embedding_cache(&conn)? {
             return Ok(vec![]);
         }
         let mut ranked: Vec<(i64, f32)> = {
@@ -4181,5 +4193,210 @@ mod tests {
         let fresh = store.insert("lesson a", &[1.0, 0.0]).unwrap();
         assert!(fresh > a);
         assert!(store.reinforce_declared(fresh, Some("s1")).unwrap());
+    }
+
+    // ---- startup transaction, legacy upgrade, HNSW gating ----------------------------
+
+    fn raw_user_version(path: &str) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn object_exists(path: &str, kind: &str, name: &str) -> bool {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = ?1 AND name = ?2",
+                params![kind, name],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            > 0
+    }
+
+    /// A `memories` table as it looked before the quality columns existed, with one row.
+    fn create_legacy_pre_v2_db(path: &str) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memories (
+                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                 content    TEXT    NOT NULL,
+                 embedding  BLOB    NOT NULL,
+                 created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memories (content, embedding) VALUES (?1, ?2)",
+            params!["old lesson", vec_to_blob(&[1.0, 0.0])],
+        )
+        .unwrap();
+    }
+
+    fn open_concurrently(path: &str, threads: usize) {
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|i| {
+                let path = path.to_string();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || -> Result<()> {
+                    barrier.wait();
+                    Store::open_ns_with_config(&path, &format!("ns{i}"), ScoringConfig::default())?;
+                    Ok(())
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join()
+                .expect("opener thread panicked")
+                .expect("concurrent open failed");
+        }
+    }
+
+    #[test]
+    fn concurrent_first_open_of_a_new_file_is_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.db").to_str().unwrap().to_string();
+        open_concurrently(&path, 8);
+        assert_eq!(raw_user_version(&path), 4);
+        let mode: String = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn pre_v2_table_is_upgraded_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db").to_str().unwrap().to_string();
+        create_legacy_pre_v2_db(&path);
+
+        let store = Store::open_ns_with_config(&path, "default", ScoringConfig::default()).unwrap();
+        assert_eq!(store.count().unwrap(), 1, "legacy row must survive");
+        drop(store);
+
+        assert_eq!(raw_user_version(&path), 4);
+        for name in [
+            "idx_memories_created_at",
+            "idx_memories_claim_key",
+            "idx_memories_store_state",
+            "idx_memories_namespace",
+        ] {
+            assert!(object_exists(&path, "index", name), "missing index {name}");
+        }
+        assert!(object_exists(&path, "table", "prototype_checkpoints"));
+        assert!(object_exists(&path, "table", "feedback_events"));
+    }
+
+    #[test]
+    fn concurrent_open_of_a_pre_v2_table_is_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db").to_str().unwrap().to_string();
+        create_legacy_pre_v2_db(&path);
+        open_concurrently(&path, 8);
+        assert_eq!(raw_user_version(&path), 4);
+    }
+
+    #[test]
+    fn reopen_from_user_version_zero_reaches_current_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zero.db").to_str().unwrap().to_string();
+        drop(Store::open_ns_with_config(&path, "default", ScoringConfig::default()).unwrap());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE prototype_checkpoints;
+                 DROP TABLE feedback_events;
+                 PRAGMA user_version = 0;",
+            )
+            .unwrap();
+
+        for _ in 0..2 {
+            drop(Store::open_ns_with_config(&path, "default", ScoringConfig::default()).unwrap());
+            assert_eq!(raw_user_version(&path), 4);
+            assert!(object_exists(&path, "table", "prototype_checkpoints"));
+            assert!(object_exists(&path, "table", "feedback_events"));
+        }
+    }
+
+    fn circle_vec(theta: f32) -> Vec<f32> {
+        vec![theta.cos(), theta.sin(), 0.0]
+    }
+
+    fn hnsw_state(store: &Store) -> (bool, bool) {
+        let inner = store.inner.read().unwrap();
+        (inner.hnsw_dirty, inner.hnsw.is_some())
+    }
+
+    fn exercise_scan_only_callers(store: &Store, query: &[f32]) {
+        store.max_similarity(query).unwrap();
+        assert_eq!(
+            hnsw_state(store),
+            (true, false),
+            "max_similarity rebuilt HNSW"
+        );
+        store.corroborate_shadow("memory text", query, &[]).unwrap();
+        assert_eq!(
+            hnsw_state(store),
+            (true, false),
+            "corroborate_shadow rebuilt HNSW"
+        );
+        assert_eq!(store.search_plain(query, 1).unwrap().len(), 1);
+        assert_eq!(
+            hnsw_state(store),
+            (true, false),
+            "search_plain rebuilt HNSW"
+        );
+    }
+
+    fn assert_search_builds_hnsw_and_is_accurate(store: &Store, query: &[f32]) {
+        let hits = store.search(query, 1, false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].content, "memory 2");
+        assert_eq!(hnsw_state(store), (false, true), "search must build HNSW");
+    }
+
+    fn small_hnsw_config() -> ScoringConfig {
+        ScoringConfig {
+            hnsw_threshold: 4,
+            ..ScoringConfig::default()
+        }
+    }
+
+    #[test]
+    fn scan_only_callers_do_not_rebuild_hnsw_in_memory() {
+        let store = Store::in_memory_with_config(small_hnsw_config()).unwrap();
+        for i in 0..6 {
+            store
+                .insert(&format!("memory {i}"), &circle_vec(i as f32 * 0.3))
+                .unwrap();
+        }
+        let query = circle_vec(0.62);
+        assert_eq!(hnsw_state(&store), (true, false));
+        exercise_scan_only_callers(&store, &query);
+        assert_search_builds_hnsw_and_is_accurate(&store, &query);
+    }
+
+    #[test]
+    fn scan_only_callers_do_not_rebuild_hnsw_after_cold_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cold.db").to_str().unwrap().to_string();
+        {
+            let store = Store::open_ns_with_config(&path, "default", small_hnsw_config()).unwrap();
+            for i in 0..6 {
+                store
+                    .insert(&format!("memory {i}"), &circle_vec(i as f32 * 0.3))
+                    .unwrap();
+            }
+        }
+        let store = Store::open_ns_with_config(&path, "default", small_hnsw_config()).unwrap();
+        assert!(!store.inner.read().unwrap().embedding_cache_loaded);
+        let query = circle_vec(0.62);
+        exercise_scan_only_callers(&store, &query);
+        assert!(store.inner.read().unwrap().embedding_cache_loaded);
+        assert_search_builds_hnsw_and_is_accurate(&store, &query);
     }
 }

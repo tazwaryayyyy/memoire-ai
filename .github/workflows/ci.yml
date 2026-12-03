@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, fix/p0-stabilization]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -92,8 +92,8 @@ jobs:
       - name: Integration tests
         run: cargo test --test integration_test
 
-      - name: Oracle, import-security, feedback, ONNX Runtime link and FFI header tests
-        run: cargo test --test oracle --test import_security --test feedback_errors --test ort_smoke --test ffi_header_parity --test namespace_feedback
+      - name: Oracle, import-security, feedback, lifecycle, ONNX Runtime link and FFI header tests
+        run: cargo test --test oracle --test import_security --test feedback_errors --test ort_smoke --test ffi_header_parity --test namespace_feedback --test lifecycle
 
       - name: Doc tests
         run: cargo test --doc
@@ -119,7 +119,7 @@ jobs:
         run: |
           cargo package --locked --list > crate-files.txt
           cat crate-files.txt
-          for f in Cargo.toml Cargo.lock README.md LICENSE THIRD_PARTY_NOTICES.md include/memoire.h migrations/v2.sql migrations/v3.sql; do
+          for f in Cargo.toml Cargo.lock README.md LICENSE THIRD_PARTY_NOTICES.md include/memoire.h migrations/v2.sql migrations/v3.sql migrations/v4.sql; do
             grep -qx "$f" crate-files.txt || { echo "::error::$f is not in the packaged crate"; exit 1; }
           done
 

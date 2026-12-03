@@ -184,17 +184,23 @@ python -c "import importlib.util as u; assert u.find_spec('server') is None and 
 
 The first real `remember()` or `recall()` call initializes FastEmbed and may download `all-MiniLM-L6-v2` (about 87 MiB: a 86.2 MiB `model.onnx` plus tokenizer and config files) into the model cache: `$HF_HOME` if set, else `$FASTEMBED_CACHE_DIR`, else `./.fastembed_cache` relative to the working directory. Set `FASTEMBED_CACHE_DIR` to share one cache. `memoire_health` checks that the native extension imports and reports `model_loaded_in_process` (whether the server process has loaded the model yet); it never opens a database or downloads the model. `memoire-mcp --warmup` downloads the model if needed and verifies a real `remember` + `recall` in a separate, short-lived process; the server still builds its own ONNX session from the cache (see `mcp-server/README.md`).
 
-For offline machines:
+For offline machines, populate a cache on a connected machine, copy it, and point the engine at it. The model repository is `Qdrant/all-MiniLM-L6-v2-onnx`, and fastembed uses the cache directory as-is: the model lands in `<cache>/models--Qdrant--all-MiniLM-L6-v2-onnx/`, with no `hub/` level.
+
+Preferred (these run the engine's own download path):
 
 ```bash
-python -c "from huggingface_hub import snapshot_download; snapshot_download('sentence-transformers/all-MiniLM-L6-v2')"
+export FASTEMBED_CACHE_DIR=/path/to/cache
+memoire-mcp --warmup            # or: memoire-cli cache-models
 ```
 
-Copy the Hugging Face cache to the target machine and set:
+Fallback for a machine that can run neither (needs `huggingface_hub`; downloads only the five files the engine reads):
 
 ```bash
-export HF_HOME=/path/to/huggingface/cache
+python scripts/download_model.py --cache-dir /path/to/cache
+python scripts/download_model.py --cache-dir /path/to/cache --verify   # offline check
 ```
+
+Copy the whole cache directory to the target machine and set `FASTEMBED_CACHE_DIR` (or `HF_HOME`, which takes precedence if set) to its location. A cache made by other Hugging Face tools keeps its repositories under `<HF_HOME>/hub/`; to reuse one, point fastembed at that `hub` directory, not at `HF_HOME` itself.
 
 ## ONNX Runtime Linking
 
