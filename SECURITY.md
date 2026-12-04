@@ -1,6 +1,6 @@
 # Security Policy
 
-Memoire is a pre-release (`0.1.1`, alpha), local-first library and tool set. This
+Memoire is a pre-release (`0.1.2`, alpha), local-first library and tool set. This
 document states what its security boundaries are, and just as importantly what they are
 not. It was written from reading the code at commit `473437c` on `main` (`v0.1.1`).
 The project has **not** had an external security audit or penetration test; a full
@@ -8,8 +8,8 @@ The project has **not** had an external security audit or penetration test; a fu
 
 ## Supported Versions
 
-`0.1.1` (alpha) is the current release on PyPI (`memoire-engine`, `memoire-mcp`), crates.io
-(`memoire-engine`) and the Official MCP Registry; `0.1.0` is superseded. Only the latest `0.1.x`
+`0.1.2` (alpha) is the current release on PyPI (`memoire-engine`, `memoire-mcp`), crates.io
+(`memoire-engine`) and the Official MCP Registry; `0.1.0` and `0.1.1` are superseded. Only the latest `0.1.x`
 release and the current tip of `main` receive fixes. Published versions are immutable and are
 not backported: a fix ships as a new version, and a fix made on `main` is not in a published
 release until such a version is released.
@@ -154,7 +154,7 @@ in-range trust. Use opt-in only for snapshots you exported yourself.
   license and notice obligations for redistributed binaries have not yet been reviewed.
 - Python dependencies for source checkouts of the MCP server are pinned in
   `mcp-server/uv.lock` (`uv sync --locked`). The published `memoire-mcp` packages do not
-  use that lockfile: `0.1.0` declares `mcp[cli]==1.27.1`, `0.1.1` declares
+  use that lockfile: `0.1.0` declares `mcp[cli]==1.27.1`, `0.1.1` and `0.1.2` declare
   `mcp[cli]>=1.30.0,<2`, and their other dependencies resolve at install time. Dependency
   advisories that affect a published artifact can only be addressed by publishing a new
   version.

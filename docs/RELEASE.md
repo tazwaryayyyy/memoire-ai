@@ -144,7 +144,7 @@ Order matters because each later step checks or depends on the earlier one:
    (OIDC + PEP 740 provenance attestations) and waits for
    `https://pypi.org/pypi/memoire-engine/<version>/json` to return HTTP 200; once approved,
    `publish-pypi-mcp` then publishes the `memoire-mcp` wheel and sdist (which depend on the
-   `memoire-engine` range in `mcp-server/pyproject.toml`, currently `>=0.1.1,<0.2.0`, and require
+   `memoire-engine` range in `mcp-server/pyproject.toml`, currently `>=0.1.2,<0.2.0`, and require
    `mcp-name: io.github.tazwaryayyyy/memoire-mcp` in the README).
 2. **crates.io (manual)**: publish `memoire-engine` (`cargo publish --dry-run --locked` first,
    then `cargo publish --locked`).

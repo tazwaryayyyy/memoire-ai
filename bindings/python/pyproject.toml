@@ -6,7 +6,7 @@ build-backend = "maturin"
 # Distribution name `memoire-engine` (published on PyPI); the import name is `memoire_engine`
 # because the unrelated PyPI project `memoire` ships its own top-level `memoire` package.
 name = "memoire-engine"
-version = "0.1.1"
+version = "0.1.2"
 description = "Local-first semantic memory engine for AI coding agents"
 readme = "README.md"
 license = { text = "MIT" }

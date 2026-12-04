@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "memoire-mcp"
-version = "0.1.1"
+version = "0.1.2"
 description = "MCP Server for the Memoire semantic memory engine"
 readme = "README.md"
 license = "MIT"
@@ -17,9 +17,14 @@ dependencies = [
     # is declared here instead of relying on `mcp` to keep depending on it. The 2.x line is
     # the one `mcp` itself requires.
     "pydantic>=2,<3",
+    # Imported directly (`import anyio.to_thread`) to run the blocking native calls on worker
+    # threads, so it is declared here instead of relying on `mcp` to keep depending on it.
+    "anyio>=4,<5",
     # Python SDK (import package `memoire_engine`), published on PyPI as `memoire-engine`.
     # The unrelated PyPI project "memoire" must never be used here.
-    "memoire-engine>=0.1.1,<0.2.0",
+    # 0.1.2 is the first engine that releases the GIL in native calls, which the async tools in
+    # `memoire_mcp.server` rely on to keep the event loop responsive.
+    "memoire-engine>=0.1.2,<0.2.0",
 ]
 
 [project.optional-dependencies]
