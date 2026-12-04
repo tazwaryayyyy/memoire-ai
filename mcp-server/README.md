@@ -134,9 +134,10 @@ README). Choose a value for how many results you want to see, not for an expecte
 
 The embedding model (`all-MiniLM-L6-v2`, about 87 MiB) is downloaded from Hugging Face the first
 time a tool needs the embedder: `memoire_remember` and `memoire_recall`, and also
-`memoire_count`, `memoire_status` and the other tools that open a database handle. On a slow link
-that one call can outlast a client's tool timeout. `memoire_health` never loads or downloads the
-model.
+the other tools that open a database handle. `memoire_count` and `memoire_status` open one only
+when the database file already exists; on a missing file they report `exists: false` and 0
+without creating a database or loading the model. On a slow link that one call can outlast a
+client's tool timeout. `memoire_health` never loads or downloads the model.
 
 **Where the cache lives.** The pinned `fastembed` crate (`=5.13.2`) decides, in this order:
 
@@ -185,7 +186,10 @@ necessarily visible to a server your client starts, so also put it in the client
 
 Highest precedence first:
 
-1. `MEMOIRE_DB_PATH`, then `MEMOIRE_DB`: explicit operator configuration, used as given.
+1. `MEMOIRE_DB_PATH`, then `MEMOIRE_DB`: explicit operator configuration, trusted as given
+   (surrounding whitespace is trimmed and a blank value counts as unset). The path is made
+   absolute with symlinks resolved, so two spellings of one file share one handle; `:memory:`
+   is left as it is.
 2. `<workspace>/.memoire_path`: **must resolve to a location inside the workspace**
    (symlinks are followed). A target outside it is rejected with an error, because the
    file lives in the repository, which may be untrusted. To use a database elsewhere,
@@ -194,7 +198,8 @@ Highest precedence first:
 
 MCP's initialize handshake carries no workspace folder, so `<workspace>` is the
 server process's working directory unless the client sends non-standard
-`workspaceFolders`/`rootUri` fields. Set `MEMOIRE_DB_PATH` explicitly if your client
+`workspaceFolders`/`rootUri` fields (the first usable `file://` folder wins, then `rootUri`;
+Windows drive and UNC forms are understood). Set `MEMOIRE_DB_PATH` explicitly if your client
 does not start the server in the project directory.
 
 ## Admin tools (off by default)

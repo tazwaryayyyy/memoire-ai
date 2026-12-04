@@ -412,6 +412,7 @@ source = { editable = "." }
 dependencies = [
     { name = "mcp", extra = ["cli"] },
     { name = "memoire-engine" },
+    { name = "pydantic" },
 ]
 
 [package.optional-dependencies]
@@ -423,6 +424,7 @@ dev = [
 requires-dist = [
     { name = "mcp", extras = ["cli"], specifier = ">=1.30.0,<2" },
     { name = "memoire-engine", editable = "../bindings/python" },
+    { name = "pydantic", specifier = ">=2,<3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.3,<10" },
 ]
 provides-extras = ["dev"]

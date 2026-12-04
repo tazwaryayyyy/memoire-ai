@@ -8,6 +8,8 @@ access to download the embedding model):
 """
 import sqlite3
 import struct
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -576,3 +578,83 @@ class TestRepeatCallsAcrossReopen:
             a.clear()
             assert a.count() == 0
             assert b.count() == kept
+
+
+# ─── native calls release the GIL ────────────────────────────────────────────
+
+class TestReleasesTheGil:
+    """A slow native call must not freeze the other Python threads.
+
+    Embedding and SQLite work runs for seconds. If it kept the GIL, an asyncio event loop
+    in the same process (the MCP server's) could not even answer a health check meanwhile.
+    """
+
+    @staticmethod
+    def _start_heartbeat():
+        state = {"ticks": 0}
+        stop = threading.Event()
+
+        def beat():
+            while not stop.is_set():
+                time.sleep(0.001)
+                state["ticks"] += 1
+
+        thread = threading.Thread(target=beat, daemon=True)
+        thread.start()
+        return state, stop, thread
+
+    def test_other_python_threads_keep_running_during_a_native_call(self, m):
+        state, stop, thread = self._start_heartbeat()
+        try:
+            time.sleep(0.2)
+            idle_rate = state["ticks"] / 0.2  # ticks/s with nothing else going on
+
+            inside_ticks, inside_seconds = 0, 0.0
+            for i in range(60):
+                text = " ".join(f"gil{i}x{j}" for j in range(4000))
+                ticks_before, started = state["ticks"], time.perf_counter()
+                m.remember(text)
+                inside_seconds += time.perf_counter() - started
+                # Ticks that happened strictly inside the call: a build that holds the
+                # GIL cannot advance the heartbeat here at all.
+                inside_ticks += state["ticks"] - ticks_before
+                if inside_seconds >= 0.4:
+                    break
+        finally:
+            stop.set()
+            thread.join(timeout=5)
+
+        if inside_seconds < 0.2:
+            pytest.skip("native calls are too fast on this machine to observe the GIL")
+        expected = idle_rate * inside_seconds
+        assert inside_ticks >= 0.3 * expected, (
+            f"heartbeat advanced {inside_ticks} ticks in {inside_seconds:.2f}s of native "
+            f"calls (about {expected:.0f} expected): the GIL was held"
+        )
+
+    def test_concurrent_calls_on_one_handle_finish_and_stay_consistent(self):
+        # The handle serialises calls on an internal lock. That lock is taken with the
+        # GIL already released; taking it first would deadlock these threads.
+        from memoire_engine.memoire_engine import Memoire as NativeMemoire
+
+        handle = NativeMemoire(":memory:")
+        errors = []
+
+        def worker(k):
+            try:
+                for i in range(10):
+                    handle.remember(f"worker {k} wrote note {i} " + "alpha beta " * 10)
+                    handle.count()
+                    handle.recall("worker note", 3)
+            except BaseException as e:  # a PanicException is a BaseException
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(k,)) for k in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=120)
+
+        assert not [t for t in threads if t.is_alive()], "threads deadlocked"
+        assert errors == []
+        assert handle.count() == 40
