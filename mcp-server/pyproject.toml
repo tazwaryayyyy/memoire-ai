@@ -13,6 +13,10 @@ requires-python = ">=3.10"
 dependencies = [
     # Stay on the 1.x SDK line this server was written against (`mcp.server.fastmcp`).
     "mcp[cli]>=1.30.0,<2",
+    # Imported directly (`from pydantic import Field`) for the tool parameter schemas, so it
+    # is declared here instead of relying on `mcp` to keep depending on it. The 2.x line is
+    # the one `mcp` itself requires.
+    "pydantic>=2,<3",
     # Python SDK (import package `memoire_engine`), published on PyPI as `memoire-engine`.
     # The unrelated PyPI project "memoire" must never be used here.
     "memoire-engine>=0.1.1,<0.2.0",

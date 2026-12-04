@@ -1,9 +1,11 @@
 import argparse
 import functools
+import inspect
 import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -15,6 +17,7 @@ from typing import (
 )
 from urllib.parse import unquote, urlparse
 
+import anyio.to_thread
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
@@ -257,16 +260,29 @@ def admin_tool(
     tool is listed at all, and again on every call as defence in depth.
     """
     def decorate(func: Callable[..., Any]) -> Callable[..., Any]:
-        @functools.wraps(func)
-        def guarded(*args: Any, **kwargs: Any) -> Any:
-            if not admin_tools_enabled():
-                logger.warning("event=admin_tool_denied tool=%s", func.__name__)
-                return error_response(
-                    "admin_tools_disabled",
-                    f"{func.__name__} is disabled by server configuration; the operator "
-                    "can enable it with MEMOIRE_ENABLE_ADMIN_TOOLS=1.",
-                )
-            return func(*args, **kwargs)
+        def refusal() -> Dict[str, Any]:
+            logger.warning("event=admin_tool_denied tool=%s", func.__name__)
+            return error_response(
+                "admin_tools_disabled",
+                f"{func.__name__} is disabled by server configuration; the operator "
+                "can enable it with MEMOIRE_ENABLE_ADMIN_TOOLS=1.",
+            )
+
+        # FastMCP decides sync vs async with `inspect.iscoroutinefunction` on the
+        # callable it is given. A sync wrapper around an `async def` tool would hand
+        # it an un-awaited coroutine, so the wrapper must be async for async tools.
+        if inspect.iscoroutinefunction(func):
+            @functools.wraps(func)
+            async def guarded(*args: Any, **kwargs: Any) -> Any:
+                if not admin_tools_enabled():
+                    return refusal()
+                return await func(*args, **kwargs)
+        else:
+            @functools.wraps(func)
+            def guarded(*args: Any, **kwargs: Any) -> Any:
+                if not admin_tools_enabled():
+                    return refusal()
+                return func(*args, **kwargs)
 
         if admin_tools_enabled():
             return mcp.tool(annotations=annotations)(guarded)
@@ -279,12 +295,51 @@ def admin_tool(
 _MAX_IMPORT_MEMORIES = 1000
 
 
-def run_memoire(ctx: Context, operation: Callable[[Memoire], T], namespace: str = "default") -> T:
-    """Run one operation against the per-DB Memoire handle under its lock."""
-    db_path = get_db_path(ctx)
+def run_memoire(
+    ctx: Context,
+    operation: Callable[[Memoire], T],
+    namespace: str = "default",
+    *,
+    db_path: Optional[str] = None,
+) -> T:
+    """Run one operation against the per-DB Memoire handle under its lock.
+
+    Blocking: it may build the handle (loading the embedding model) and runs the whole
+    operation inside the native engine. Tools call it through `run_memoire_async`.
+    Pass `db_path` when the caller already resolved it, so that the path it checked and
+    the path that gets opened cannot differ.
+    """
+    if db_path is None:
+        db_path = get_db_path(ctx)
     memoire = get_memoire(db_path, namespace)
     with get_memoire_lock(db_path, namespace):
         return operation(memoire)
+
+
+async def run_memoire_async(
+    ctx: Context,
+    operation: Callable[[Memoire], T],
+    namespace: str = "default",
+    *,
+    db_path: Optional[str] = None,
+) -> T:
+    """`run_memoire` on a worker thread, so a slow call never stalls the event loop.
+
+    FastMCP runs a sync tool directly on the event loop, so one multi-second embedding
+    call would block every other request (including `memoire_health`) until it
+    returned. Offloading is only half of the fix: the worker thread keeps the event
+    loop responsive only if the native engine releases the GIL while it works, which
+    `memoire-engine` builds after 0.1.1 do. Against 0.1.1 the tools are still correct,
+    but the loop stays blocked for the duration of each native call.
+
+    The worker is not abandoned when the request is cancelled through an anyio cancel
+    scope, which is how the MCP SDK cancels a request and shuts down: with the default
+    `abandon_on_cancel=False` the call waits for the thread, so a cancelled request
+    cannot leave a write half-applied in the background. (A bare `asyncio.Task.cancel()`
+    would not wait; nothing in the server cancels that way.)
+    """
+    return await anyio.to_thread.run_sync(
+        functools.partial(run_memoire, ctx, operation, namespace, db_path=db_path))
 
 
 _NATIVE_EXTENSION_HINT = (
@@ -328,17 +383,53 @@ def model_loaded_in_process() -> bool:
     return len(_memoire_instances) > 0
 
 
-def _file_uri_to_path(uri: Any) -> Optional[str]:
-    """Convert a file:// URI to a local path; None for anything else."""
+_DRIVE_HOST_RE = re.compile(r"^[A-Za-z]:$")
+_DRIVE_PATH_RE = re.compile(r"^/[A-Za-z]:(?:/|$)")
+
+
+def _file_uri_to_path(uri: Any, *, windows: Optional[bool] = None) -> Optional[str]:
+    r"""Convert a file:// URI to a local path; None for anything else.
+
+    `windows` selects Windows path semantics and defaults to the host OS. It is a
+    parameter so that the Windows forms can be tested on any platform.
+
+    Forms handled:
+      file:///C:/Users/me/proj      -> C:/Users/me/proj          (Windows)
+      file://C:/Users/me/proj       -> C:/Users/me/proj          (Windows; a drive
+                                       letter that a sloppy client put in the host)
+      file://server/share/dir       -> \\server\share\dir        (Windows UNC)
+      file://localhost/C:/x         -> same as file:///C:/x
+      file:///home/me/proj          -> /home/me/proj             (POSIX)
+
+    A URI naming a remote host on a POSIX host is not a local path and gives None.
+    """
+    if windows is None:
+        windows = os.name == "nt"
     if not isinstance(uri, str):
         return None
-    parsed = urlparse(uri)
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        return None
     if parsed.scheme != "file":
         return None
+    host = parsed.netloc
     path = unquote(parsed.path)
-    # Windows file URIs look like file:///C:/...
-    if os.name == "nt" and path.startswith("/"):
-        path = path[1:]
+    if "\x00" in host or "\x00" in path:
+        return None
+
+    # `file://C:/x` parses as host "C:" and path "/x": the drive belongs to the path.
+    if _DRIVE_HOST_RE.match(host):
+        host, path = "", "/" + host + path
+    if host.lower() == "localhost":
+        host = ""
+
+    if host:
+        if not windows or not path.strip("/"):
+            return None  # a remote host on POSIX, or a UNC name without a share
+        return "\\\\" + host + path.replace("/", "\\")
+    if windows and _DRIVE_PATH_RE.match(path):
+        path = path[1:]  # "/C:/x" -> "C:/x"
     return path
 
 
@@ -387,24 +478,58 @@ def _read_memoire_path_override(project_root: str) -> Optional[str]:
     return target
 
 
+_MEMORY_DB = ":memory:"
+
+
+def _explicit_db_path() -> Optional[str]:
+    """MEMOIRE_DB_PATH, then MEMOIRE_DB, trimmed; unset, empty and blank all mean unset."""
+    for name in ("MEMOIRE_DB_PATH", "MEMOIRE_DB"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return None
+
+
+def _workspace_root_from_client(params: Any) -> Optional[str]:
+    """First usable `file://` workspace folder, else `rootUri`, from initialize params.
+
+    `workspaceFolders` is a non-standard extra, so pydantic hands it over as the raw
+    JSON: a list of dicts from a real client, objects in tests. Both shapes are read.
+    A folder that is not a usable `file://` URI is skipped, not treated as the end.
+    """
+    folders = getattr(params, "workspaceFolders", None)
+    if isinstance(folders, (list, tuple)):
+        for folder in folders:
+            uri = folder.get("uri") if isinstance(folder, Mapping) else getattr(folder, "uri", None)
+            candidate = _file_uri_to_path(uri)
+            if candidate:
+                return candidate
+    return _file_uri_to_path(getattr(params, "rootUri", None)) or None
+
+
 def get_db_path(ctx: Context) -> str:
     """Resolve the database path.
 
     Precedence, highest first:
       1. MEMOIRE_DB_PATH, then MEMOIRE_DB: explicit operator configuration,
-         trusted as given (any location).
+         trusted as given (any location). Surrounding whitespace is trimmed and a
+         blank value counts as unset.
       2. `<root>/.memoire_path`: workspace-controlled, so it must resolve
          inside `<root>` (DbPathError otherwise).
       3. `<root>/memoire.db`.
+
+    A file path is returned absolute with symlinks resolved, so two spellings of one
+    file share one handle and lock, and a later existence check and the open agree on
+    the same path. `:memory:` is returned unchanged.
 
     Workspace root: the MCP spec's initialize params carry no workspace folder,
     so this normally falls back to the server's cwd. Clients that send
     non-standard `workspaceFolders` / `rootUri` extras in initialize are
     honoured via `session.client_params` (pydantic keeps extras).
     """
-    explicit = os.environ.get("MEMOIRE_DB_PATH") or os.environ.get("MEMOIRE_DB")
+    explicit = _explicit_db_path()
     if explicit:
-        return os.path.normpath(explicit)
+        return explicit if explicit == _MEMORY_DB else os.path.realpath(explicit)
 
     project_root = os.getcwd()
 
@@ -413,12 +538,7 @@ def get_db_path(ctx: Context) -> str:
         session = getattr(request_context, "session", None)
         params = getattr(session, "client_params", None)
         if params is not None:
-            candidate = None
-            folders = getattr(params, "workspaceFolders", None)
-            if folders:
-                candidate = _file_uri_to_path(getattr(folders[0], "uri", None))
-            if candidate is None:
-                candidate = _file_uri_to_path(getattr(params, "rootUri", None))
+            candidate = _workspace_root_from_client(params)
             if candidate:
                 project_root = candidate
     except Exception as e:
@@ -429,7 +549,7 @@ def get_db_path(ctx: Context) -> str:
     if override:
         return override
 
-    return os.path.normpath(os.path.join(project_root, "memoire.db"))
+    return os.path.realpath(os.path.join(project_root, "memoire.db"))
 
 
 def get_memoire(db_path: str, namespace: str = "default") -> Memoire:
@@ -453,6 +573,23 @@ def get_memoire_lock(db_path: str, namespace: str = "default") -> threading.Lock
     cache_key = (db_path, namespace)
     get_memoire(db_path, namespace)
     return _memoire_locks[cache_key]
+
+
+def _resolve_db(ctx: Context) -> Tuple[str, bool]:
+    """Resolve the database path and say whether there is a database to read.
+
+    True for `:memory:` (a handle always has one) and for a file that exists; False for
+    a file path with nothing at it yet, where opening a handle would create an empty
+    database and load the embedding model. Blocking (it may read `.memoire_path` and
+    stats the path): call it from a worker thread.
+    """
+    db_path = get_db_path(ctx)
+    return db_path, db_path == _MEMORY_DB or os.path.exists(db_path)
+
+
+def _db_size_bytes(db_path: str) -> int:
+    """Size of the database file on disk; 0 when there is no such file (`:memory:`)."""
+    return os.path.getsize(db_path) if os.path.exists(db_path) else 0
 
 
 _NamespaceParam = Annotated[
@@ -487,7 +624,7 @@ _MemoryIdsParam = Annotated[
 
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
-def memoire_remember(
+async def memoire_remember(
     content: Annotated[str, Field(description=(
         "Text to store. It is split into chunks that are embedded and saved separately. "
         "Must not be blank."))],
@@ -505,7 +642,7 @@ def memoire_remember(
         return error_response("invalid_argument", "content must not be empty")
 
     try:
-        ids = run_memoire(ctx, lambda memoire: memoire.remember_ids(
+        ids = await run_memoire_async(ctx, lambda memoire: memoire.remember_ids(
             content), namespace=namespace)
         # memory_ids are what memoire_reinforce / memoire_penalize take. A chunk that
         # exactly duplicates an existing memory is not stored and has no id here.
@@ -535,7 +672,7 @@ def empty_recall_hint(include_shadow: bool) -> str:
 
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
-def memoire_recall(
+async def memoire_recall(
     query: _RecallQueryParam,
     ctx: Context,
     top_k: _RecallTopKParam = 5,
@@ -557,7 +694,7 @@ def memoire_recall(
         return error_response("invalid_argument", "top_k must be between 1 and 50", top_k=top_k)
 
     try:
-        results = run_memoire(ctx, lambda memoire: memoire.recall(
+        results = await run_memoire_async(ctx, lambda memoire: memoire.recall(
             query, top_k=top_k, include_hidden=include_shadow), namespace=namespace)
         memories = [
             {
@@ -584,7 +721,7 @@ def memoire_recall(
 
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
-def memoire_reinforce(
+async def memoire_reinforce(
     memory_id: Annotated[int, Field(description=(
         "Id of the memory to reinforce: a positive integer from memoire_remember or "
         "memoire_recall."))],
@@ -608,7 +745,7 @@ def memoire_reinforce(
         return error_response("invalid_argument", "agent_output must not be empty")
 
     try:
-        reinforced = run_memoire(
+        reinforced = await run_memoire_async(
             ctx,
             lambda memoire: memoire.reinforce_if_used(
                 memory_id, agent_output, task_succeeded, session_id=SESSION_ID),
@@ -623,7 +760,7 @@ def memoire_reinforce(
 
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
-def memoire_penalize(
+async def memoire_penalize(
     memory_ids: _MemoryIdsParam,
     failure_severity: Annotated[float, Field(description=(
         "Gate in [0.0, 1.0], not a weight: any value above 0 records exactly one failure "
@@ -659,7 +796,7 @@ def memoire_penalize(
 
     try:
         ids = unique_ids(memory_ids)
-        results = run_memoire(
+        results = await run_memoire_async(
             ctx,
             lambda memoire: penalize_memories(memoire, ids, failure_severity, key),
             namespace=namespace,
@@ -672,7 +809,7 @@ def memoire_penalize(
 
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
-def memoire_batch_feedback(
+async def memoire_batch_feedback(
     memory_ids: _MemoryIdsParam,
     task_succeeded: Annotated[bool, Field(description=(
         "Explicit verdict for the task: true reinforces every memory, false records one "
@@ -729,7 +866,7 @@ def memoire_batch_feedback(
                 requested=len(ids),
             )
 
-        return run_memoire(ctx, apply_feedback, namespace=namespace)
+        return await run_memoire_async(ctx, apply_feedback, namespace=namespace)
     except Exception as e:
         logger.exception("event=memoire_batch_feedback_failed")
         return error_response("batch_feedback_failed", str(e))
@@ -738,7 +875,7 @@ def memoire_batch_feedback(
 
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
-def memoire_recall_explained(
+async def memoire_recall_explained(
     query: _RecallQueryParam,
     ctx: Context,
     top_k: _RecallTopKParam = 5,
@@ -772,7 +909,7 @@ def memoire_recall_explained(
                     query, top_k=top_k, include_hidden=include_shadow)
             ]
 
-        return ok_response(attributions=run_memoire(ctx, op, namespace=namespace))
+        return ok_response(attributions=await run_memoire_async(ctx, op, namespace=namespace))
     except Exception as e:
         logger.exception("event=memoire_recall_explained_failed")
         return error_response("recall_explained_failed", str(e))
@@ -780,7 +917,7 @@ def memoire_recall_explained(
 
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
-def memoire_identify_gaps(
+async def memoire_identify_gaps(
     queries: Annotated[List[str], Field(description=(
         "Queries to check. Must not be empty; blank entries are skipped."))],
     ctx: Context,
@@ -828,7 +965,7 @@ def memoire_identify_gaps(
             return gaps
 
         return ok_response(
-            gaps=run_memoire(ctx, op, namespace=namespace), min_trust=threshold)
+            gaps=await run_memoire_async(ctx, op, namespace=namespace), min_trust=threshold)
     except Exception as e:
         logger.exception("event=memoire_identify_gaps_failed")
         return error_response("identify_gaps_failed", str(e))
@@ -836,7 +973,7 @@ def memoire_identify_gaps(
 
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
-def memoire_namespace_health(
+async def memoire_namespace_health(
     ctx: Context,
     probes: Annotated[List[str] | None, Field(description=(
         "Optional probe queries used to test recall coverage. Blank entries are skipped. "
@@ -879,34 +1016,40 @@ def memoire_namespace_health(
                 "probes": probe_rows,
             }
 
-        return ok_response(health=run_memoire(ctx, op, namespace=namespace))
+        return ok_response(health=await run_memoire_async(ctx, op, namespace=namespace))
     except Exception as e:
         logger.exception("event=memoire_namespace_health_failed")
         return error_response("namespace_health_failed", str(e))
 
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=True, openWorldHint=False))
-def memoire_status(
+async def memoire_status(
     ctx: Context,
     namespace: _NamespaceParam = "default",
 ) -> dict:
     """
-    Report the resolved database path, its size on disk, `total_memories` for the namespace,
-    this server's `session_id` and the MEMOIRE_TRIAL_CAP override (`trial_cap`, null when unset).
-    If the resolved path does not exist yet, an empty database is initialized there and
-    `total_memories` is 0, so a zero count can mean a wrong path: check `db_path`.
+    Report the resolved database path, whether it exists, its size on disk, `total_memories`
+    for the namespace, this server's `session_id` and the MEMOIRE_TRIAL_CAP override
+    (`trial_cap`, null when unset). If the resolved path does not exist yet, no database is
+    created: `exists` is false and `total_memories` and `db_size_bytes` are 0, so a zero
+    count can mean a wrong path: check `db_path`.
     To check the native extension without opening a database use memoire_health.
     """
     db_path = None
     try:
-        db_path = get_db_path(ctx)
-        total_memories = run_memoire(
-            ctx, lambda memoire: memoire.count(), namespace=namespace)
-
-        db_size = os.path.getsize(db_path) if os.path.exists(db_path) else 0
+        db_path, exists = await anyio.to_thread.run_sync(_resolve_db, ctx)
+        if exists:
+            total_memories = await run_memoire_async(
+                ctx, lambda memoire: memoire.count(), namespace=namespace, db_path=db_path)
+            db_size = await anyio.to_thread.run_sync(_db_size_bytes, db_path)
+        else:
+            # Opening a handle here would create an empty database at a path that may
+            # be wrong, and load the embedding model, just to report 0.
+            total_memories, db_size = 0, 0
         return ok_response(
             status="ok",
             db_path=db_path,
+            exists=exists,
             db_size_bytes=db_size,
             total_memories=total_memories,
             session_id=SESSION_ID,
@@ -937,7 +1080,7 @@ def memoire_health() -> dict:
 
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
-def memoire_resolve_conflicts(
+async def memoire_resolve_conflicts(
     memory_id: Annotated[int, Field(description=(
         "Id of the memory to check against the other live memories in the namespace: a "
         "positive integer from memoire_remember or memoire_recall."))],
@@ -955,7 +1098,7 @@ def memoire_resolve_conflicts(
         return error_response("invalid_argument", "memory_id must be positive", memory_id=memory_id)
 
     try:
-        run_memoire(ctx, lambda memoire: memoire.resolve_contradictions(
+        await run_memoire_async(ctx, lambda memoire: memoire.resolve_contradictions(
             memory_id), namespace=namespace)
         return ok_response(memory_id=memory_id, resolved=True)
     except Exception as e:
@@ -966,7 +1109,7 @@ def memoire_resolve_conflicts(
 
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
-def memoire_forget(
+async def memoire_forget(
     memory_id: Annotated[int, Field(description=(
         "Id of the memory to delete: a positive integer from memoire_remember or "
         "memoire_recall. An id from another namespace is reported as not found."))],
@@ -982,7 +1125,7 @@ def memoire_forget(
         return error_response("invalid_argument", "memory_id must be positive", memory_id=memory_id)
 
     try:
-        success = run_memoire(ctx, lambda memoire: memoire.forget(
+        success = await run_memoire_async(ctx, lambda memoire: memoire.forget(
             memory_id), namespace=namespace)
         return ok_response(memory_id=memory_id, deleted=success)
     except Exception as e:
@@ -992,19 +1135,23 @@ def memoire_forget(
 
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=True, openWorldHint=False))
-def memoire_count(
+async def memoire_count(
     ctx: Context,
     namespace: _NamespaceParam = "default",
 ) -> dict:
     """
     Return `total_memories`: the number of stored memory chunks in the namespace, including
-    hidden ones such as quarantined memories (archived rows are not counted).
+    hidden ones such as quarantined memories (archived rows are not counted). If the
+    database file does not exist yet, `exists` is false and the count is 0; none is created.
     For the database path and size use memoire_status.
     """
     try:
-        count = run_memoire(
-            ctx, lambda memoire: memoire.count(), namespace=namespace)
-        return ok_response(total_memories=count)
+        db_path, exists = await anyio.to_thread.run_sync(_resolve_db, ctx)
+        if not exists:
+            return ok_response(exists=False, total_memories=0)
+        count = await run_memoire_async(
+            ctx, lambda memoire: memoire.count(), namespace=namespace, db_path=db_path)
+        return ok_response(exists=True, total_memories=count)
     except Exception as e:
         logger.exception("event=memoire_count_failed")
         return error_response("count_failed", str(e))
@@ -1012,7 +1159,7 @@ def memoire_count(
 
 @admin_tool(annotations=ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
-def memoire_clear(
+async def memoire_clear(
     ctx: Context,
     namespace: _NamespaceParam = "default",
 ) -> dict:
@@ -1022,7 +1169,7 @@ def memoire_clear(
     MEMOIRE_ENABLE_ADMIN_TOOLS=1. To delete a single memory use memoire_forget.
     """
     try:
-        run_memoire(ctx, lambda memoire: memoire.clear(), namespace=namespace)
+        await run_memoire_async(ctx, lambda memoire: memoire.clear(), namespace=namespace)
         return ok_response(cleared=True)
     except Exception as e:
         logger.exception("event=memoire_clear_failed")
@@ -1031,7 +1178,7 @@ def memoire_clear(
 
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=True, openWorldHint=False))
-def memoire_export(
+async def memoire_export(
     ctx: Context,
     namespace: _NamespaceParam = "default",
 ) -> dict:
@@ -1042,7 +1189,7 @@ def memoire_export(
     metadata.
     """
     try:
-        snapshot = run_memoire(ctx, lambda memoire: memoire.export_namespace(), namespace=namespace)
+        snapshot = await run_memoire_async(ctx, lambda memoire: memoire.export_namespace(), namespace=namespace)
         return ok_response(snapshot=snapshot)
     except Exception as e:
         logger.exception("event=memoire_export_failed")
@@ -1051,7 +1198,7 @@ def memoire_export(
 
 @admin_tool(annotations=ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
-def memoire_import(
+async def memoire_import(
     snapshot: Annotated[dict, Field(description=(
         "The `snapshot` value returned by memoire_export: a dict with a `memories` list of "
         "at most 1000 entries, each with a `content` string (entries without one are "
@@ -1080,7 +1227,7 @@ def memoire_import(
             f"snapshot has more than {_MAX_IMPORT_MEMORIES} memories; import it in smaller batches",
         )
     try:
-        count = run_memoire(
+        count = await run_memoire_async(
             ctx,
             lambda memoire: memoire.import_namespace(snapshot, preserve_trust=False),
             namespace=namespace,

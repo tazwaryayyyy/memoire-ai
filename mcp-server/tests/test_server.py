@@ -24,6 +24,30 @@ MCP_SERVER_DIR = Path(__file__).resolve().parents[1]
 SOURCE_BINDINGS = MCP_SERVER_DIR.parent / "bindings" / "python"
 
 
+class _SyncTools:
+    """Call the server's tool functions from sync tests.
+
+    Blocking tools are `async def` (FastMCP awaits them on its event loop), so a direct
+    call returns a coroutine. This drives each one with `asyncio.run`, which is what the
+    server's loop does with a tool call, and passes sync tools (`memoire_health`) through.
+    Introspection tests keep using `server.<tool>` itself.
+    """
+
+    def __getattr__(self, name):
+        fn = getattr(server, name)
+        if not inspect.iscoroutinefunction(fn):
+            return fn
+
+        @functools.wraps(fn)
+        def call(*args, **kwargs):
+            return asyncio.run(fn(*args, **kwargs))
+
+        return call
+
+
+tools = _SyncTools()
+
+
 @dataclass
 class FakeMemory:
     id: int
@@ -117,6 +141,14 @@ class FakeMemoire:
         ]
 
 
+def _create_db_file(name: str = "memoire.db") -> Path:
+    """An existing (empty) database file in the cwd. `FakeMemoire` never reads it; the
+    status/count tools only look at whether the path exists before opening a handle."""
+    path = Path(name)
+    path.touch()
+    return path
+
+
 @pytest.fixture
 def workspace_tmp():
     path = Path.cwd() / "target" / "mcp-server-tests" / uuid4().hex
@@ -151,7 +183,7 @@ def test_db_path_prefers_env(monkeypatch):
     monkeypatch.setenv("MEMOIRE_DB_PATH", "/tmp/custom.db")
 
     assert server.get_db_path(
-        SimpleNamespace()) == os.path.normpath("/tmp/custom.db")
+        SimpleNamespace()) == os.path.realpath("/tmp/custom.db")
 
 
 def test_db_path_reads_workspace_override(workspace_tmp):
@@ -192,7 +224,7 @@ def test_health_check_failure(monkeypatch):
 
 
 def test_remember_returns_structured_success():
-    response = server.memoire_remember(
+    response = tools.memoire_remember(
         "Fixed pagination bug", SimpleNamespace())
 
     assert response == {"ok": True, "error": None,
@@ -201,7 +233,7 @@ def test_remember_returns_structured_success():
 
 
 def test_recall_hides_hidden_rows_by_default_via_the_engine():
-    response = server.memoire_recall(
+    response = tools.memoire_recall(
         "input validation", SimpleNamespace(), top_k=5)
 
     assert response["ok"] is True
@@ -211,7 +243,7 @@ def test_recall_hides_hidden_rows_by_default_via_the_engine():
 
 def test_recall_can_include_shadow():
     # include_shadow maps onto the engine's include_hidden switch.
-    response = server.memoire_recall(
+    response = tools.memoire_recall(
         "input validation",
         SimpleNamespace(),
         top_k=5,
@@ -224,7 +256,7 @@ def test_recall_can_include_shadow():
 
 
 def test_recall_surfaces_exposure_and_a_status_derived_from_it():
-    response = server.memoire_recall(
+    response = tools.memoire_recall(
         "q", SimpleNamespace(), top_k=5, include_shadow=True)
 
     by_id = {item["id"]: item for item in response["memories"]}
@@ -235,7 +267,7 @@ def test_recall_surfaces_exposure_and_a_status_derived_from_it():
 
 
 def test_invalid_inputs_do_not_initialize_native_handle():
-    response = server.memoire_recall("", SimpleNamespace(), top_k=5)
+    response = tools.memoire_recall("", SimpleNamespace(), top_k=5)
 
     assert response["ok"] is False
     assert response["error"]["code"] == "invalid_argument"
@@ -243,7 +275,7 @@ def test_invalid_inputs_do_not_initialize_native_handle():
 
 
 def test_batch_feedback_success_reinforces_each_memory():
-    response = server.memoire_batch_feedback(
+    response = tools.memoire_batch_feedback(
         [1, 2],
         task_succeeded=True,
         task_output="validated inputs",
@@ -259,9 +291,12 @@ def test_batch_feedback_success_reinforces_each_memory():
 
 
 def test_status_uses_memoire_api_not_sqlite():
-    response = server.memoire_status(SimpleNamespace())
+    _create_db_file()  # a database that exists: the count comes from the engine handle
+
+    response = tools.memoire_status(SimpleNamespace())
 
     assert response["ok"] is True
+    assert response["exists"] is True
     assert response["total_memories"] == 2
     assert response["db_path"].endswith("memoire.db")
 
@@ -275,7 +310,7 @@ def test_db_path_falls_back_to_cwd_for_spec_only_client(workspace_tmp):
     # Spec-conformant initialize params carry no workspace folder.
     params = SimpleNamespace(protocolVersion="2025-06-18", capabilities=None)
 
-    assert server.get_db_path(_ctx_with_params(params)) == os.path.normpath(
+    assert server.get_db_path(_ctx_with_params(params)) == os.path.realpath(
         os.path.join(os.getcwd(), "memoire.db"))
 
 
@@ -287,33 +322,33 @@ def test_db_path_uses_root_uri_when_workspace_folders_not_file_uri(workspace_tmp
         rootUri=root.as_uri(),
     )
 
-    assert server.get_db_path(_ctx_with_params(params)) == os.path.normpath(
+    assert server.get_db_path(_ctx_with_params(params)) == os.path.realpath(
         str(root / "memoire.db"))
 
 
 def test_recall_passes_top_k_through_without_overfetching(monkeypatch):
-    response = server.memoire_recall("q", SimpleNamespace(), top_k=1)
+    response = tools.memoire_recall("q", SimpleNamespace(), top_k=1)
 
     assert [m["id"] for m in response["memories"]] == [1]
     assert FakeMemoire.instances[0].recall_calls == [(1, False)]
 
 
 def test_recall_returns_at_most_top_k_after_filtering():
-    response = server.memoire_recall(
+    response = tools.memoire_recall(
         "q", SimpleNamespace(), top_k=1, include_shadow=True)
 
     assert len(response["memories"]) == 1
 
 
 def test_recall_status_does_not_claim_trust_for_active_memories():
-    response = server.memoire_recall("q", SimpleNamespace())
+    response = tools.memoire_recall("q", SimpleNamespace())
 
     assert "Trusted" not in response["memories"][0]["status"]
 
 
 def test_recall_explained_hides_hidden_rows_by_default_via_the_engine():
-    hidden = server.memoire_recall_explained("q", SimpleNamespace())
-    shown = server.memoire_recall_explained(
+    hidden = tools.memoire_recall_explained("q", SimpleNamespace())
+    shown = tools.memoire_recall_explained(
         "q", SimpleNamespace(), include_shadow=True)
 
     assert [a["memory"]["id"] for a in hidden["attributions"]] == [1]
@@ -324,7 +359,7 @@ def test_recall_explained_hides_hidden_rows_by_default_via_the_engine():
 
 @pytest.mark.parametrize("severity", [float("nan"), float("inf"), -0.1, 1.1])
 def test_penalize_rejects_non_finite_or_out_of_range_severity(severity):
-    response = server.memoire_penalize([1], severity, SimpleNamespace())
+    response = tools.memoire_penalize([1], severity, SimpleNamespace())
 
     assert response["ok"] is False
     assert response["error"]["code"] == "invalid_argument"
@@ -332,8 +367,8 @@ def test_penalize_rejects_non_finite_or_out_of_range_severity(severity):
 
 
 def test_penalize_passes_event_id_only_when_one_is_given():
-    server.memoire_penalize([1], 1.0, SimpleNamespace())
-    server.memoire_penalize([1], 1.0, SimpleNamespace(), event_id="run-7:attempt-1")
+    tools.memoire_penalize([1], 1.0, SimpleNamespace())
+    tools.memoire_penalize([1], 1.0, SimpleNamespace(), event_id="run-7:attempt-1")
 
     assert FakeMemoire.instances[0].penalize_kwargs == [
         {}, {"event_id": "run-7:attempt-1"}]
@@ -343,18 +378,18 @@ def test_penalize_passes_event_id_only_when_one_is_given():
 
 @pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
 def test_penalize_treats_blank_event_id_as_absent(blank):
-    response = server.memoire_penalize([1], 1.0, SimpleNamespace(), event_id=blank)
+    response = tools.memoire_penalize([1], 1.0, SimpleNamespace(), event_id=blank)
 
     assert response["ok"] is True
     assert FakeMemoire.instances[0].penalize_kwargs == [{}]
 
 
 def test_penalize_strips_event_id_and_rejects_an_overlong_one():
-    server.memoire_penalize([1], 1.0, SimpleNamespace(), event_id="  run-7  ")
+    tools.memoire_penalize([1], 1.0, SimpleNamespace(), event_id="  run-7  ")
     assert FakeMemoire.instances[0].penalize_kwargs == [{"event_id": "run-7"}]
 
     FakeMemoire.instances.clear()
-    response = server.memoire_penalize(
+    response = tools.memoire_penalize(
         [1], 1.0, SimpleNamespace(), event_id="x" * (server.MAX_EVENT_ID_LENGTH + 1))
     assert response["ok"] is False
     assert response["error"]["code"] == "invalid_argument"
@@ -371,7 +406,7 @@ def test_clean_event_id_normalises_absent_blank_and_padded_keys():
 
 
 def test_penalize_collapses_repeated_ids_before_calling_the_engine():
-    response = server.memoire_penalize([1, 1, 2, 1], 1.0, SimpleNamespace())
+    response = tools.memoire_penalize([1, 1, 2, 1], 1.0, SimpleNamespace())
 
     assert response["ok"] is True
     assert FakeMemoire.instances[0].penalized == [([1, 2], 1.0)]
@@ -379,7 +414,7 @@ def test_penalize_collapses_repeated_ids_before_calling_the_engine():
 
 
 def test_batch_feedback_failure_dedupes_ids_and_forwards_event_id():
-    response = server.memoire_batch_feedback(
+    response = tools.memoire_batch_feedback(
         [1, 1, 2], task_succeeded=False, task_output="",
         ctx=SimpleNamespace(), event_id="task-42")
 
@@ -391,14 +426,14 @@ def test_batch_feedback_failure_dedupes_ids_and_forwards_event_id():
 
 
 def test_batch_feedback_failure_without_event_id_sends_no_keyword():
-    server.memoire_batch_feedback(
+    tools.memoire_batch_feedback(
         [1], task_succeeded=False, task_output="", ctx=SimpleNamespace())
 
     assert FakeMemoire.instances[0].penalize_kwargs == [{}]
 
 
 def test_batch_feedback_success_dedupes_ids_and_ignores_event_id():
-    response = server.memoire_batch_feedback(
+    response = tools.memoire_batch_feedback(
         [1, 2, 1], task_succeeded=True, task_output="validated inputs",
         ctx=SimpleNamespace(), event_id="task-42")
 
@@ -413,7 +448,7 @@ def test_batch_feedback_success_dedupes_ids_and_ignores_event_id():
 
 
 def test_batch_feedback_rejects_an_overlong_event_id():
-    response = server.memoire_batch_feedback(
+    response = tools.memoire_batch_feedback(
         [1], task_succeeded=False, task_output="", ctx=SimpleNamespace(),
         event_id="x" * (server.MAX_EVENT_ID_LENGTH + 1))
 
@@ -431,29 +466,29 @@ def test_penalize_still_works_against_an_engine_without_event_id(monkeypatch):
 
     monkeypatch.setattr(FakeMemoire, "penalize_if_used", legacy)
 
-    ok = server.memoire_penalize([1], 1.0, SimpleNamespace())
+    ok = tools.memoire_penalize([1], 1.0, SimpleNamespace())
     assert ok["ok"] is True
 
-    refused = server.memoire_penalize([1], 1.0, SimpleNamespace(), event_id="e1")
+    refused = tools.memoire_penalize([1], 1.0, SimpleNamespace(), event_id="e1")
     assert refused["ok"] is False
     assert refused["error"]["code"] == "penalize_failed"
 
 
 def test_export_uses_standard_envelope_and_round_trips_into_import(monkeypatch):
     monkeypatch.setenv("MEMOIRE_ENABLE_ADMIN_TOOLS", "1")
-    exported = server.memoire_export(SimpleNamespace())
+    exported = tools.memoire_export(SimpleNamespace())
 
     assert exported["ok"] is True and exported["error"] is None
     assert exported["snapshot"]["memoire_export_version"] == 1
 
-    imported = server.memoire_import(exported["snapshot"], SimpleNamespace())
+    imported = tools.memoire_import(exported["snapshot"], SimpleNamespace())
 
     assert imported == {"ok": True, "error": None, "imported": 2}
 
 
 def test_import_rejects_snapshot_without_memories_list(monkeypatch):
     monkeypatch.setenv("MEMOIRE_ENABLE_ADMIN_TOOLS", "1")
-    response = server.memoire_import({"memories": "nope"}, SimpleNamespace())
+    response = tools.memoire_import({"memories": "nope"}, SimpleNamespace())
 
     assert response["ok"] is False
     assert response["error"]["code"] == "invalid_argument"
@@ -505,20 +540,20 @@ def test_explicit_env_overrides_memoire_path_file(monkeypatch, workspace_tmp):
     _write_marker(workspace_tmp, "from-file.db")
     monkeypatch.setenv("MEMOIRE_DB_PATH", "/tmp/explicit.db")
 
-    assert server.get_db_path(SimpleNamespace()) == os.path.normpath("/tmp/explicit.db")
+    assert server.get_db_path(SimpleNamespace()) == os.path.realpath("/tmp/explicit.db")
 
 
 def test_legacy_env_name_also_overrides_memoire_path_file(monkeypatch, workspace_tmp):
     _write_marker(workspace_tmp, "from-file.db")
     monkeypatch.setenv("MEMOIRE_DB", "/tmp/legacy.db")
 
-    assert server.get_db_path(SimpleNamespace()) == os.path.normpath("/tmp/legacy.db")
+    assert server.get_db_path(SimpleNamespace()) == os.path.realpath("/tmp/legacy.db")
 
 
 def test_empty_env_var_is_treated_as_unset(monkeypatch, workspace_tmp):
     monkeypatch.setenv("MEMOIRE_DB_PATH", "")
 
-    assert server.get_db_path(SimpleNamespace()) == os.path.normpath(
+    assert server.get_db_path(SimpleNamespace()) == os.path.realpath(
         os.path.join(os.getcwd(), "memoire.db"))
 
 
@@ -582,14 +617,14 @@ def test_memoire_path_pointing_at_workspace_root_is_rejected(workspace_tmp):
 def test_blank_memoire_path_file_falls_back_to_default(workspace_tmp):
     _write_marker(workspace_tmp, "  \n\n")
 
-    assert server.get_db_path(SimpleNamespace()) == os.path.normpath(
+    assert server.get_db_path(SimpleNamespace()) == os.path.realpath(
         os.path.join(os.getcwd(), "memoire.db"))
 
 
 def test_tool_reports_rejected_memoire_path_without_opening_a_database(workspace_tmp):
     _write_marker(workspace_tmp, "../outside-secret.db")
 
-    response = server.memoire_status(SimpleNamespace())
+    response = tools.memoire_status(SimpleNamespace())
 
     assert response["ok"] is False
     assert response["error"]["code"] == "status_failed"
@@ -601,7 +636,7 @@ def test_tool_reports_rejected_memoire_path_without_opening_a_database(workspace
 # ─── admin tools are opt-in ──────────────────────────────────────────────────
 
 def test_clear_is_refused_by_default():
-    response = server.memoire_clear(SimpleNamespace())
+    response = tools.memoire_clear(SimpleNamespace())
 
     assert response["ok"] is False
     assert response["error"]["code"] == "admin_tools_disabled"
@@ -609,7 +644,7 @@ def test_clear_is_refused_by_default():
 
 
 def test_import_is_refused_by_default():
-    response = server.memoire_import({"memories": []}, SimpleNamespace())
+    response = tools.memoire_import({"memories": []}, SimpleNamespace())
 
     assert response["ok"] is False
     assert response["error"]["code"] == "admin_tools_disabled"
@@ -620,7 +655,7 @@ def test_import_is_refused_by_default():
 def test_clear_works_when_admin_tools_enabled(monkeypatch, value):
     monkeypatch.setenv("MEMOIRE_ENABLE_ADMIN_TOOLS", value)
 
-    response = server.memoire_clear(SimpleNamespace())
+    response = tools.memoire_clear(SimpleNamespace())
 
     assert response["ok"] is True
     assert FakeMemoire.instances[0].cleared is True
@@ -630,14 +665,14 @@ def test_clear_works_when_admin_tools_enabled(monkeypatch, value):
 def test_clear_stays_refused_for_non_truthy_values(monkeypatch, value):
     monkeypatch.setenv("MEMOIRE_ENABLE_ADMIN_TOOLS", value)
 
-    assert server.memoire_clear(SimpleNamespace())["error"]["code"] == "admin_tools_disabled"
+    assert tools.memoire_clear(SimpleNamespace())["error"]["code"] == "admin_tools_disabled"
 
 
 def test_import_never_asks_core_to_preserve_trust(monkeypatch):
     monkeypatch.setenv("MEMOIRE_ENABLE_ADMIN_TOOLS", "1")
     snapshot = {"memories": [{"content": "x", "trust_ema": 1.0, "reinforcement_count": 999}]}
 
-    response = server.memoire_import(snapshot, SimpleNamespace())
+    response = tools.memoire_import(snapshot, SimpleNamespace())
 
     assert response["ok"] is True
     assert FakeMemoire.instances[0].imported == [(snapshot, False)]
@@ -647,7 +682,7 @@ def test_import_rejects_oversized_snapshot(monkeypatch):
     monkeypatch.setenv("MEMOIRE_ENABLE_ADMIN_TOOLS", "1")
     snapshot = {"memories": [{"content": "x"}] * (server._MAX_IMPORT_MEMORIES + 1)}
 
-    response = server.memoire_import(snapshot, SimpleNamespace())
+    response = tools.memoire_import(snapshot, SimpleNamespace())
 
     assert response["ok"] is False
     assert response["error"]["code"] == "invalid_argument"
@@ -684,7 +719,7 @@ def test_admin_tools_are_not_listed_unless_enabled():
 # ---- Step 8b-3: session id, trial cap, engine-owned thresholds ----
 
 def test_reinforce_passes_the_per_process_session_id():
-    response = server.memoire_reinforce(
+    response = tools.memoire_reinforce(
         1, "validated inputs", True, SimpleNamespace())
 
     assert response["ok"] is True
@@ -696,7 +731,7 @@ def test_session_id_is_stable_within_a_process_and_namespaced():
     assert server.SESSION_ID.startswith(f"mcp-{os.getpid()}-")
     assert len(server.SESSION_ID) > len(f"mcp-{os.getpid()}-")
     first = server.SESSION_ID
-    server.memoire_reinforce(1, "out", True, SimpleNamespace())
+    tools.memoire_reinforce(1, "out", True, SimpleNamespace())
     assert server.SESSION_ID == first
 
 
@@ -720,13 +755,13 @@ def test_trial_cap_from_env_rejects_invalid_values(monkeypatch, raw):
 def test_trial_cap_env_reaches_the_engine_handle(monkeypatch):
     monkeypatch.setenv("MEMOIRE_TRIAL_CAP", "3")
 
-    server.memoire_recall("q", SimpleNamespace())
+    tools.memoire_recall("q", SimpleNamespace())
 
     assert FakeMemoire.instances[0].options == {"trial_cap": 3}
 
 
 def test_engine_default_trial_cap_is_not_overridden_when_unset():
-    server.memoire_recall("q", SimpleNamespace())
+    tools.memoire_recall("q", SimpleNamespace())
 
     assert FakeMemoire.instances[0].options == {}
 
@@ -734,7 +769,7 @@ def test_engine_default_trial_cap_is_not_overridden_when_unset():
 def test_invalid_trial_cap_is_a_tool_error_not_a_crash(monkeypatch):
     monkeypatch.setenv("MEMOIRE_TRIAL_CAP", "oops")
 
-    response = server.memoire_recall("q", SimpleNamespace())
+    response = tools.memoire_recall("q", SimpleNamespace())
 
     assert response["ok"] is False
     assert "MEMOIRE_TRIAL_CAP" in response["error"]["message"]
@@ -755,7 +790,7 @@ def test_main_refuses_to_start_with_an_invalid_trial_cap(monkeypatch):
 def test_status_reports_session_id_and_trial_cap(monkeypatch):
     monkeypatch.setenv("MEMOIRE_TRIAL_CAP", "2")
 
-    response = server.memoire_status(SimpleNamespace())
+    response = tools.memoire_status(SimpleNamespace())
 
     assert response["ok"] is True
     assert response["session_id"] == server.SESSION_ID
@@ -774,7 +809,7 @@ def test_identify_gaps_defaults_to_the_engine_hint_threshold(monkeypatch):
 
     monkeypatch.setattr(server, "Memoire", Trusts)
 
-    response = server.memoire_identify_gaps(
+    response = tools.memoire_identify_gaps(
         ["known topic", "unknown topic"], SimpleNamespace())
 
     assert response["min_trust"] == 0.33
@@ -783,7 +818,7 @@ def test_identify_gaps_defaults_to_the_engine_hint_threshold(monkeypatch):
 
 
 def test_identify_gaps_explicit_min_trust_overrides_the_engine_default():
-    response = server.memoire_identify_gaps(
+    response = tools.memoire_identify_gaps(
         ["q"], SimpleNamespace(), min_trust=0.95)
 
     assert response["min_trust"] == 0.95
@@ -792,7 +827,7 @@ def test_identify_gaps_explicit_min_trust_overrides_the_engine_default():
 
 @pytest.mark.parametrize("bad", [-0.1, 1.5, float("nan")])
 def test_identify_gaps_rejects_out_of_range_min_trust(bad):
-    response = server.memoire_identify_gaps(["q"], SimpleNamespace(), min_trust=bad)
+    response = tools.memoire_identify_gaps(["q"], SimpleNamespace(), min_trust=bad)
 
     assert response["ok"] is False
     assert response["error"]["code"] == "invalid_argument"
@@ -808,7 +843,7 @@ def test_namespace_health_uses_the_engine_hint_threshold(monkeypatch):
 
     monkeypatch.setattr(server, "Memoire", Trusts)
 
-    response = server.memoire_namespace_health(SimpleNamespace(), probes=["a", "b"])
+    response = tools.memoire_namespace_health(SimpleNamespace(), probes=["a", "b"])
 
     health = response["health"]
     assert health["trust_threshold"] == 0.33
@@ -821,7 +856,7 @@ def test_thresholds_error_surfaces_as_a_tool_error(monkeypatch):
 
     monkeypatch.setattr(server, "policy_thresholds", boom)
 
-    response = server.memoire_namespace_health(SimpleNamespace(), probes=["a"])
+    response = tools.memoire_namespace_health(SimpleNamespace(), probes=["a"])
 
     assert response["ok"] is False
 
@@ -848,8 +883,9 @@ def test_health_tool_reports_extension_and_model_state_without_building_a_handle
 def test_health_tool_after_a_real_tool_call_reports_the_model_loaded(monkeypatch):
     monkeypatch.setattr(server, "_get_lib", lambda: object())
     assert server.memoire_health()["model_loaded_in_process"] is False
+    _create_db_file()  # on a missing database memoire_count opens nothing (see P1-2)
 
-    server.memoire_count(SimpleNamespace())
+    tools.memoire_count(SimpleNamespace())
 
     assert server.memoire_health()["model_loaded_in_process"] is True
 
@@ -901,7 +937,7 @@ class EmptyMemoire(FakeMemoire):
 def test_empty_recall_carries_a_hint_that_does_not_blame_the_query(monkeypatch):
     monkeypatch.setattr(server, "Memoire", EmptyMemoire)
 
-    response = server.memoire_recall("anything", SimpleNamespace(), top_k=5)
+    response = tools.memoire_recall("anything", SimpleNamespace(), top_k=5)
 
     assert response["ok"] is True
     assert response["memories"] == []
@@ -917,7 +953,7 @@ def test_empty_recall_carries_a_hint_that_does_not_blame_the_query(monkeypatch):
 def test_empty_operator_view_recall_does_not_claim_hidden_rows_are_omitted(monkeypatch):
     monkeypatch.setattr(server, "Memoire", EmptyMemoire)
 
-    response = server.memoire_recall(
+    response = tools.memoire_recall(
         "anything", SimpleNamespace(), top_k=5, include_shadow=True)
 
     assert response["memories"] == []
@@ -927,7 +963,7 @@ def test_empty_operator_view_recall_does_not_claim_hidden_rows_are_omitted(monke
 
 
 def test_populated_recall_has_no_hint_key():
-    response = server.memoire_recall("q", SimpleNamespace(), top_k=5)
+    response = tools.memoire_recall("q", SimpleNamespace(), top_k=5)
 
     assert [item["id"] for item in response["memories"]] == [1]
     assert "hint" not in response
@@ -941,7 +977,7 @@ def test_recall_error_envelope_has_no_hint(monkeypatch):
 
     monkeypatch.setattr(server, "Memoire", Boom)
 
-    response = server.memoire_recall("q", SimpleNamespace())
+    response = tools.memoire_recall("q", SimpleNamespace())
 
     assert response["ok"] is False
     assert "hint" not in response
@@ -1384,9 +1420,11 @@ def test_no_description_recommends_include_shadow():
 def test_documented_caveats_stay_in_the_descriptions():
     specs = _listed_tool_specs("1")
 
-    # An empty database is created at an unknown path: a zero count may mean a wrong path.
-    assert "empty database" in specs["memoire_status"]["description"]
+    # A missing database is reported, not created: a zero count may mean a wrong path.
+    assert "no database is" in specs["memoire_status"]["description"]
+    assert "created" in specs["memoire_status"]["description"]
     assert "wrong path" in specs["memoire_status"]["description"]
+    assert "exists" in specs["memoire_count"]["description"]
     # resolved=true does not mean a conflict was found, or even that the id exists.
     assert "even if the id does not exist" in specs["memoire_resolve_conflicts"]["description"]
     # Export must not be a dead end when the admin tools are off.
@@ -1422,13 +1460,13 @@ def test_ctx_stays_a_bare_context_annotation(name):
 def test_direct_positional_and_keyword_calls_still_work():
     ctx = SimpleNamespace()
 
-    assert server.memoire_recall("q", ctx, 1, False, "ns")["ok"] is True
-    assert server.memoire_recall(query="q", ctx=ctx, top_k=1)["ok"] is True
-    assert server.memoire_penalize([1], 1.0, ctx, "ns", "evt-1")["ok"] is True
-    assert server.memoire_batch_feedback(
+    assert tools.memoire_recall("q", ctx, 1, False, "ns")["ok"] is True
+    assert tools.memoire_recall(query="q", ctx=ctx, top_k=1)["ok"] is True
+    assert tools.memoire_penalize([1], 1.0, ctx, "ns", "evt-1")["ok"] is True
+    assert tools.memoire_batch_feedback(
         [1], True, "out", ctx, "ns", None)["ok"] is True
-    assert server.memoire_identify_gaps(["q"], ctx, 2, 0.5, "ns")["ok"] is True
-    assert server.memoire_namespace_health(ctx, ["p"], "ns")["ok"] is True
+    assert tools.memoire_identify_gaps(["q"], ctx, 2, 0.5, "ns")["ok"] is True
+    assert tools.memoire_namespace_health(ctx, ["p"], "ns")["ok"] is True
 
 
 def test_admin_tool_forwards_annotations_when_enabled(monkeypatch):
@@ -1487,3 +1525,501 @@ def test_admin_tool_runs_the_wrapped_function_when_enabled_in_both_forms(monkeyp
 
     assert bare_admin(SimpleNamespace(), "x") == {"ok": True, "namespace": "x"}
     assert plain_admin(SimpleNamespace()) == {"ok": True, "namespace": "default"}
+
+
+# ─── P0-1: blocking tools are async and run off the event loop ──────────────
+
+_BLOCKING_TOOLS = sorted(set(EXPECTED_SIGNATURES) - {"memoire_health"})
+
+
+@pytest.mark.parametrize("name", _BLOCKING_TOOLS)
+def test_every_blocking_tool_is_a_coroutine_function(name):
+    # FastMCP calls a sync tool straight on its event loop, so a blocking tool that is
+    # not `async def` would stall every other request. Includes the guarded admin tools.
+    assert inspect.iscoroutinefunction(getattr(server, name)), name
+
+
+def test_memoire_health_stays_a_fast_sync_tool():
+    assert not inspect.iscoroutinefunction(server.memoire_health)
+
+
+class _AsyncTools:
+    """`server.<tool>` as awaitable coroutines, for tests that run their own event loop."""
+
+    def __getattr__(self, name):
+        return getattr(server, name)
+
+
+tools_async = _AsyncTools()
+
+
+def _slow_run_memoire(entered, release, record_threads=None, finished=None):
+    """A stand-in for `run_memoire` that blocks until `release` is set."""
+    def slow(ctx, operation, namespace="default", *, db_path=None):
+        if record_threads is not None:
+            record_threads.append(threading.current_thread())
+        entered.set()
+        assert release.wait(timeout=5), "the test never released the slow call"
+        if finished is not None:
+            finished.set()
+        return [101]
+    return slow
+
+
+def test_health_completes_while_a_slow_tool_call_is_blocked_in_a_worker_thread(monkeypatch):
+    monkeypatch.setattr(server, "_get_lib", lambda: object())
+    entered, release = threading.Event(), threading.Event()
+    worker_threads = []
+    monkeypatch.setattr(
+        server, "run_memoire", _slow_run_memoire(entered, release, worker_threads))
+
+    async def scenario():
+        loop_thread = threading.current_thread()
+        slow = asyncio.create_task(tools_async.memoire_remember("x", SimpleNamespace()))
+        # Wait, without blocking the loop, until the call is parked in its worker thread.
+        for _ in range(500):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set(), "the slow call never started"
+
+        # Had the call run on the loop, this line would not be reached until the 5 s
+        # timeout in `slow` expired, and `slow` would already be done (with an error).
+        health = server.memoire_health()
+        slow_finished_early = slow.done()
+
+        release.set()
+        return loop_thread, health, slow_finished_early, await slow
+
+    loop_thread, health, slow_finished_early, remembered = asyncio.run(scenario())
+
+    assert health["ok"] is True
+    assert slow_finished_early is False
+    assert worker_threads and worker_threads[0] is not loop_thread
+    assert remembered["ok"] is True and remembered["memory_ids"] == [101]
+
+
+def test_a_second_tool_call_is_served_while_the_first_is_blocked(monkeypatch, workspace_tmp):
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(server, "run_memoire", _slow_run_memoire(entered, release))
+
+    async def scenario():
+        slow = asyncio.create_task(tools_async.memoire_remember("x", SimpleNamespace()))
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        # A different tool, on the same loop, with no database yet: answered at once.
+        count = await asyncio.wait_for(tools_async.memoire_count(SimpleNamespace()), 3)
+        release.set()
+        await slow
+        return count
+
+    assert asyncio.run(scenario()) == {
+        "ok": True, "error": None, "exists": False, "total_memories": 0}
+
+
+def test_cancelling_through_an_anyio_scope_waits_for_the_worker(monkeypatch):
+    # How the MCP SDK cancels a request: the worker finishes its call first, so a
+    # cancelled write is never left half-applied in a thread nobody is waiting for.
+    import anyio
+
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    monkeypatch.setattr(
+        server, "run_memoire", _slow_run_memoire(entered, release, finished=finished))
+
+    async def scenario():
+        async with anyio.create_task_group() as tg:
+            async def call():
+                await tools_async.memoire_remember("x", SimpleNamespace())
+
+            tg.start_soon(call)
+            while not entered.is_set():
+                await anyio.sleep(0.01)
+            threading.Timer(0.2, release.set).start()
+            tg.cancel_scope.cancel()
+        # Leaving the group means the shielded worker call has returned.
+        return finished.is_set()
+
+    assert anyio.run(scenario) is True
+
+
+def test_run_memoire_async_forwards_arguments_to_run_memoire(monkeypatch):
+    seen = {}
+
+    def fake(ctx, operation, namespace="default", *, db_path=None):
+        seen.update(ctx=ctx, namespace=namespace, db_path=db_path,
+                    result=operation("handle"))
+        return "returned"
+
+    monkeypatch.setattr(server, "run_memoire", fake)
+    ctx = SimpleNamespace()
+
+    result = asyncio.run(server.run_memoire_async(
+        ctx, lambda handle: handle.upper(), namespace="ns", db_path="/some/x.db"))
+
+    assert result == "returned"
+    assert seen == {"ctx": ctx, "namespace": "ns", "db_path": "/some/x.db", "result": "HANDLE"}
+
+
+# FastMCP.call_tool is what a client request ends up in: it must await the tool.
+
+def _call_tool_json(mcp_server, name, arguments):
+    blocks = asyncio.run(mcp_server.call_tool(name, arguments))
+    assert len(blocks) == 1
+    return json.loads(blocks[0].text)
+
+
+def test_call_tool_awaits_a_real_async_tool_end_to_end():
+    response = _call_tool_json(server.mcp, "memoire_remember", {"content": "via call_tool"})
+
+    assert response == {"ok": True, "error": None, "chunks_stored": 1, "memory_ids": [101]}
+    assert FakeMemoire.instances[0].remembered == ["via call_tool"]
+
+
+def test_call_tool_serves_recall_and_the_sync_health_tool(monkeypatch):
+    monkeypatch.setattr(server, "_get_lib", lambda: object())
+
+    recall = _call_tool_json(server.mcp, "memoire_recall", {"query": "q", "top_k": 1})
+    health = _call_tool_json(server.mcp, "memoire_health", {})
+
+    assert recall["ok"] is True and [m["id"] for m in recall["memories"]] == [1]
+    assert health["ok"] is True and health["native_extension_available"] is True
+
+
+def test_async_admin_tool_is_awaited_by_call_tool_and_still_guarded(monkeypatch):
+    monkeypatch.setenv("MEMOIRE_ENABLE_ADMIN_TOOLS", "1")
+    fresh = FastMCP("async-admin-probe")
+    monkeypatch.setattr(server, "mcp", fresh)
+
+    @server.admin_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))
+    async def dummy_admin(ctx: server.Context, namespace: str = "default") -> dict:
+        """Dummy async admin tool."""
+        await asyncio.sleep(0)
+        return {"ok": True, "namespace": namespace}
+
+    # The wrapper must itself be a coroutine function, or FastMCP would hand back an
+    # un-awaited coroutine instead of a result.
+    assert inspect.iscoroutinefunction(dummy_admin)
+    assert [t.name for t in asyncio.run(fresh.list_tools())] == ["dummy_admin"]
+    assert _call_tool_json(fresh, "dummy_admin", {"namespace": "x"}) == {
+        "ok": True, "namespace": "x"}
+
+    # Defence in depth: the flag is re-read on every call, not only at import time.
+    monkeypatch.delenv("MEMOIRE_ENABLE_ADMIN_TOOLS")
+    refused = _call_tool_json(fresh, "dummy_admin", {})
+    assert refused["ok"] is False
+    assert refused["error"]["code"] == "admin_tools_disabled"
+
+
+def test_async_admin_tool_refuses_when_disabled_in_both_decorator_forms(monkeypatch):
+    fresh = FastMCP("async-admin-disabled-probe")
+    monkeypatch.setattr(server, "mcp", fresh)
+
+    @server.admin_tool
+    async def bare_admin(ctx: server.Context) -> dict:
+        """Bare form."""
+        return {"ok": True}
+
+    @server.admin_tool(annotations=ToolAnnotations(readOnlyHint=False))
+    async def annotated_admin(ctx: server.Context) -> dict:
+        """Annotated form."""
+        return {"ok": True}
+
+    assert asyncio.run(fresh.list_tools()) == []
+    for fn in (bare_admin, annotated_admin):
+        assert inspect.iscoroutinefunction(fn)
+        assert asyncio.run(fn(SimpleNamespace()))["error"]["code"] == "admin_tools_disabled"
+
+
+def test_real_admin_tool_runs_through_call_tool_in_a_server_process(workspace_tmp):
+    """`memoire_clear` as registered by the real module with the flag set, end to end."""
+    code = (
+        "import asyncio, json, os, sys\n"
+        f"sys.path.insert(0, {str(MCP_SERVER_DIR)!r})\n"
+        f"sys.path.append({str(SOURCE_BINDINGS)!r})\n"
+        "import memoire_mcp.server as s\n"
+        "cleared = []\n"
+        "class Fake:\n"
+        "    def __init__(self, db_path, namespace='default', **options):\n"
+        "        self.namespace = namespace\n"
+        "    def clear(self):\n"
+        "        cleared.append(self.namespace)\n"
+        "def call():\n"
+        "    blocks = asyncio.run(s.mcp.call_tool('memoire_clear', {'namespace': 'ns'}))\n"
+        "    return json.loads(blocks[0].text)\n"
+        "s.Memoire = Fake\n"
+        "first = call()\n"
+        "del os.environ['MEMOIRE_ENABLE_ADMIN_TOOLS']\n"
+        "second = call()\n"
+        "print(json.dumps({'first': first, 'second': second, 'cleared': cleared}))\n"
+    )
+    env = {**os.environ, "MEMOIRE_ENABLE_ADMIN_TOOLS": "1"}
+    env.pop("MEMOIRE_DB_PATH", None)
+    env.pop("MEMOIRE_DB", None)
+    result = subprocess.run([sys.executable, "-c", code], env=env, cwd=workspace_tmp,
+                            capture_output=True, text=True, timeout=60)
+
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out["first"] == {"ok": True, "error": None, "cleared": True}
+    assert out["second"]["error"]["code"] == "admin_tools_disabled"
+    assert out["cleared"] == ["ns"]  # the refused second call never reached the engine
+
+
+# ─── P1-2: status and count never create a database ─────────────────────────
+
+_STATUS_KEYS = {"ok", "error", "status", "db_path", "exists", "db_size_bytes",
+                "total_memories", "session_id", "trial_cap"}
+
+
+def test_status_on_a_missing_database_opens_nothing_and_creates_nothing(workspace_tmp):
+    response = tools.memoire_status(SimpleNamespace())
+
+    assert response["ok"] is True
+    assert response["exists"] is False
+    assert response["total_memories"] == 0
+    assert response["db_size_bytes"] == 0
+    assert response["db_path"] == os.path.realpath(workspace_tmp / "memoire.db")
+    assert FakeMemoire.instances == []   # no handle was built, so no model was loaded
+    assert server._memoire_instances == {}
+    assert not (workspace_tmp / "memoire.db").exists()
+
+
+def test_status_keeps_every_existing_key_and_only_adds_exists():
+    missing = tools.memoire_status(SimpleNamespace())
+    _create_db_file()
+    present = tools.memoire_status(SimpleNamespace())
+
+    assert set(missing) == set(present) == _STATUS_KEYS
+    assert missing["status"] == present["status"] == "ok"
+    assert missing["session_id"] == present["session_id"] == server.SESSION_ID
+
+
+def test_status_reports_the_size_of_an_existing_database():
+    _create_db_file().write_bytes(b"x" * 123)
+
+    response = tools.memoire_status(SimpleNamespace())
+
+    assert response["exists"] is True
+    assert response["db_size_bytes"] == 123
+    assert response["total_memories"] == 2
+
+
+def test_status_opens_exactly_the_path_it_checked(monkeypatch, workspace_tmp):
+    (workspace_tmp / "sub").mkdir()
+    _create_db_file("db.sqlite")
+    monkeypatch.setenv("MEMOIRE_DB_PATH", "sub/../db.sqlite")  # relative, not normalised
+
+    response = tools.memoire_status(SimpleNamespace())
+
+    assert response["exists"] is True
+    assert os.path.isabs(response["db_path"])
+    assert FakeMemoire.instances[0].db_path == response["db_path"]
+
+
+def test_status_and_count_treat_an_in_memory_database_as_existing(monkeypatch):
+    monkeypatch.setenv("MEMOIRE_DB_PATH", ":memory:")
+
+    status = tools.memoire_status(SimpleNamespace())
+    count = tools.memoire_count(SimpleNamespace())
+
+    assert status["exists"] is True
+    assert status["db_path"] == ":memory:"
+    assert status["db_size_bytes"] == 0
+    assert status["total_memories"] == 2
+    assert count == {"ok": True, "error": None, "exists": True, "total_memories": 2}
+    assert [i.db_path for i in FakeMemoire.instances] == [":memory:"]
+
+
+def test_count_on_a_missing_database_opens_nothing_and_creates_nothing(workspace_tmp):
+    response = tools.memoire_count(SimpleNamespace(), namespace="other")
+
+    assert response == {"ok": True, "error": None, "exists": False, "total_memories": 0}
+    assert FakeMemoire.instances == []
+    assert server._memoire_instances == {}
+    assert not (workspace_tmp / "memoire.db").exists()
+
+
+def test_count_on_an_existing_database_reads_through_the_engine():
+    _create_db_file()
+
+    response = tools.memoire_count(SimpleNamespace(), namespace="other")
+
+    assert response == {"ok": True, "error": None, "exists": True, "total_memories": 2}
+    assert FakeMemoire.instances[0].namespace == "other"
+
+
+def test_count_reports_a_rejected_memoire_path_without_opening_a_database(workspace_tmp):
+    _write_marker(workspace_tmp, "../outside-secret.db")
+
+    response = tools.memoire_count(SimpleNamespace())
+
+    assert response["ok"] is False
+    assert response["error"]["code"] == "count_failed"
+    assert "outside-secret" not in json.dumps(response)
+    assert FakeMemoire.instances == []
+
+
+def test_tools_that_write_still_create_the_database_handle(workspace_tmp):
+    # Only the read-only status/count tools skip a missing file; remember must open it.
+    assert tools.memoire_remember("first", SimpleNamespace())["ok"] is True
+    assert len(FakeMemoire.instances) == 1
+
+
+# ─── P1-3: workspace URIs and database path normalisation ───────────────────
+
+@pytest.mark.parametrize("uri,windows,expected", [
+    ("file:///C:/Users/me/proj", True, "C:/Users/me/proj"),
+    ("file://C:/Users/me/proj", True, "C:/Users/me/proj"),          # drive in the host slot
+    ("file://c:/Users/me/proj", True, "c:/Users/me/proj"),
+    ("file:///C:/My%20Docs/proj", True, "C:/My Docs/proj"),
+    ("file://localhost/C:/Users/me", True, "C:/Users/me"),
+    ("file://server/share/dir", True, "\\\\server\\share\\dir"),     # UNC
+    ("file://SERVER/Share/My%20Dir", True, "\\\\SERVER\\Share\\My Dir"),
+    ("file:///Users/me/proj", True, "/Users/me/proj"),               # no drive: stays rooted
+    ("file:///home/me/proj", False, "/home/me/proj"),
+    ("file:///home/me/p%20q", False, "/home/me/p q"),
+    ("file://localhost/home/me", False, "/home/me"),
+])
+def test_file_uri_to_path_forms(uri, windows, expected):
+    assert server._file_uri_to_path(uri, windows=windows) == expected
+
+
+@pytest.mark.parametrize("uri,windows", [
+    ("https://example.invalid/x", False),
+    ("https://example.invalid/x", True),
+    ("/plain/path", False),
+    ("", False),
+    (None, False),
+    (42, True),
+    ("file://server/share/dir", False),   # a remote host is not a local path on POSIX
+    ("file://server", True),              # a UNC name without a share
+    ("file:///a%00b", False),             # NUL byte
+])
+def test_file_uri_to_path_rejects_what_is_not_a_local_path(uri, windows):
+    assert server._file_uri_to_path(uri, windows=windows) is None
+
+
+def test_file_uri_to_path_defaults_to_the_host_os_for_a_real_uri(workspace_tmp):
+    path = server._file_uri_to_path(workspace_tmp.as_uri())
+
+    assert os.path.realpath(path) == os.path.realpath(workspace_tmp)
+
+
+def _db_for(params):
+    return server.get_db_path(_ctx_with_params(params))
+
+
+def test_first_usable_workspace_folder_wins_over_unusable_earlier_ones(workspace_tmp):
+    first, second = workspace_tmp / "first", workspace_tmp / "second"
+    first.mkdir()
+    second.mkdir()
+    params = SimpleNamespace(workspaceFolders=[
+        SimpleNamespace(uri="https://example.invalid/x"),
+        SimpleNamespace(uri=None),
+        SimpleNamespace(name="no uri attribute at all"),
+        SimpleNamespace(uri=second.as_uri()),
+        SimpleNamespace(uri=first.as_uri()),
+    ])
+
+    assert _db_for(params) == os.path.realpath(second / "memoire.db")
+
+
+def test_workspace_folders_given_as_plain_dicts_are_read(workspace_tmp):
+    # pydantic keeps the extra `workspaceFolders` as raw JSON, so a real client's
+    # entries are dicts, not objects with a `uri` attribute.
+    root = workspace_tmp / "proj"
+    root.mkdir()
+    params = SimpleNamespace(workspaceFolders=[
+        {"name": "no uri"}, {"uri": root.as_uri(), "name": "proj"}])
+
+    assert _db_for(params) == os.path.realpath(root / "memoire.db")
+
+
+def test_real_initialize_params_workspace_folders_are_honoured(workspace_tmp):
+    from mcp.types import ClientCapabilities, Implementation, InitializeRequestParams
+
+    root = workspace_tmp / "proj"
+    root.mkdir()
+    params = InitializeRequestParams(
+        protocolVersion="2025-06-18",
+        capabilities=ClientCapabilities(),
+        clientInfo=Implementation(name="probe", version="1"),
+        workspaceFolders=[{"uri": root.as_uri(), "name": "proj"}],
+    )
+
+    assert _db_for(params) == os.path.realpath(root / "memoire.db")
+
+
+def test_unusable_workspace_folders_fall_back_to_root_uri(workspace_tmp):
+    root = workspace_tmp / "root"
+    root.mkdir()
+    params = SimpleNamespace(
+        workspaceFolders=[SimpleNamespace(uri="https://example.invalid/x"), {"uri": 5}],
+        rootUri=root.as_uri(),
+    )
+
+    assert _db_for(params) == os.path.realpath(root / "memoire.db")
+
+
+@pytest.mark.parametrize("folders", [
+    [], None, "file:///not/a/list", [SimpleNamespace(uri="https://example.invalid/x")]])
+def test_no_usable_workspace_folder_and_no_root_uri_falls_back_to_cwd(folders):
+    params = SimpleNamespace(workspaceFolders=folders)
+
+    assert _db_for(params) == os.path.realpath(os.path.join(os.getcwd(), "memoire.db"))
+
+
+@pytest.mark.parametrize("blank", ["", " ", "   ", "\t\n"])
+def test_blank_env_vars_are_treated_as_unset(monkeypatch, blank):
+    monkeypatch.setenv("MEMOIRE_DB_PATH", blank)
+    monkeypatch.setenv("MEMOIRE_DB", blank)
+
+    assert server.get_db_path(SimpleNamespace()) == os.path.realpath(
+        os.path.join(os.getcwd(), "memoire.db"))
+
+
+def test_blank_primary_env_var_falls_through_to_the_legacy_one(monkeypatch):
+    monkeypatch.setenv("MEMOIRE_DB_PATH", "   ")
+    monkeypatch.setenv("MEMOIRE_DB", "/tmp/legacy.db")
+
+    assert server.get_db_path(SimpleNamespace()) == os.path.realpath("/tmp/legacy.db")
+
+
+def test_env_db_path_is_stripped(monkeypatch):
+    monkeypatch.setenv("MEMOIRE_DB_PATH", "  /tmp/padded.db \n")
+
+    assert server.get_db_path(SimpleNamespace()) == os.path.realpath("/tmp/padded.db")
+
+
+@pytest.mark.parametrize("raw", [":memory:", "  :memory:  "])
+def test_in_memory_database_name_is_left_untouched(monkeypatch, raw):
+    monkeypatch.setenv("MEMOIRE_DB_PATH", raw)
+
+    assert server.get_db_path(SimpleNamespace()) == ":memory:"
+
+
+def test_relative_env_path_becomes_absolute_and_normalised(monkeypatch, workspace_tmp):
+    monkeypatch.setenv("MEMOIRE_DB_PATH", "sub/../x.db")
+
+    path = server.get_db_path(SimpleNamespace())
+
+    assert os.path.isabs(path)
+    assert path == os.path.realpath(workspace_tmp / "x.db")
+
+
+def test_two_spellings_of_one_database_resolve_to_one_path(monkeypatch, workspace_tmp):
+    real = workspace_tmp / "real.db"
+    real.touch()
+    link = workspace_tmp / "link.db"
+    try:
+        os.symlink(real, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not permitted on this platform")
+
+    monkeypatch.setenv("MEMOIRE_DB_PATH", str(link))
+    via_link = server.get_db_path(SimpleNamespace())
+    monkeypatch.setenv("MEMOIRE_DB_PATH", str(real))
+    via_real = server.get_db_path(SimpleNamespace())
+
+    # One path means one cached handle and one lock for the file, not two.
+    assert via_link == via_real == os.path.realpath(real)
