@@ -41,4 +41,4 @@ __all__ = [
     # Framework adapters (opt-in — requires langchain-core or llama-index-core)
     # from memoire_engine.adapters import MemoireRetriever, MemoireIndex
 ]
-__version__ = "0.1.1"
+__version__ = "0.1.2"

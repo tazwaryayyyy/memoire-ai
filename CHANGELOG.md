@@ -7,8 +7,10 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 > **Release status:** `0.1.1` (alpha) was published on 2026-11-29 to PyPI (`memoire-engine`,
 > `memoire-mcp`), crates.io (`memoire-engine`), and the Official MCP Registry, with GitHub
-> Release `v0.1.1` (tag `v0.1.1`, commit `473437c`). The `[0.1.1]` section below
-> holds the entries that landed after the `v0.1.0` tag (see README Known Limitation 5 for how the
+> Release `v0.1.1` (tag `v0.1.1`, commit `473437c`). `0.1.2` is the version in this tree; whether
+> it has been published is recorded in `docs/RELEASE.md` (Published Releases), not here. The
+> `[0.1.2]` section below holds the entries that landed after the `v0.1.1` tag, and `[0.1.1]`
+> holds those that landed after the `v0.1.0` tag (see README Known Limitation 5 for how the
 > published `0.1.0` artifacts differ from each other). The `0.2.0` / `0.3.0` entries and the
 > `0.1.0 — 2024-01-XX` entry at the bottom record pre-publication development milestones that were
 > never published; they are unrelated to the published versions.
@@ -16,6 +18,111 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ---
 
 ## [Unreleased]
+
+## [0.1.2] — 2026-12-04
+
+Everything below landed on `main` after the `v0.1.1` tag (`473437c`).
+
+### Release preparation (`0.1.2`)
+- Versions: `Cargo.toml`, `bindings/python/pyproject.toml`, `mcp-server/pyproject.toml`,
+  `memoire_engine.__version__` and both version fields of `mcp-server/server.json` are `0.1.2`.
+  `dashboard/package.json` (private, experimental) and `bindings/node/package.json`
+  (unmaintained) are not release artifacts and keep their own `0.1.0`.
+- **`memoire-mcp` now requires `memoire-engine>=0.1.2,<0.2.0`** (was `>=0.1.1,<0.2.0`). The async
+  tools below call the engine from worker threads, and only the `0.1.2` engine releases the GIL
+  while a native call runs. Against a `0.1.1` engine the tools still return correct results, but
+  the event loop stays blocked for the duration of each native call.
+- `memoire-mcp` now declares `pydantic>=2,<3` and `anyio>=4,<5`. Both are imported directly by
+  `memoire_mcp.server`; neither was declared in the published `0.1.1` metadata (they arrived
+  through `mcp`).
+- Docs: `README.md`, `bindings/python/README.md`, `mcp-server/README.md`, `docs/RELEASE.md` and
+  `SECURITY.md` name `0.1.2` as the current release and keep the `0.1.0` and `0.1.1` provenance
+  facts. `docs/RELEASE.md` Published Releases gains a `0.1.2` entry only after `0.1.2` is
+  published.
+- Not changed: the C ABI (`include/memoire.h`, `src/ffi.rs`), the SQLite `user_version` (4), the
+  `MEMOIRE_TRIAL_CAP` default, MCP tool names, parameter names and defaults (compared against
+  `v0.1.1`), and the frozen `eval/` files and reports. The `prereg-8d` verdict
+  (`gate_not_passed`) stands: no accuracy-improvement claim is made for `0.1.2`.
+
+### Added (MCP tool schemas and annotations)
+- Every one of the 16 tools (14 standard, 2 admin-gated) now publishes parameter descriptions
+  (`Annotated[..., Field(description=...)]`), a concise docstring and explicit
+  `ToolAnnotations`: `openWorldHint=False` on all 16; `readOnlyHint=True` on `memoire_status`,
+  `memoire_health`, `memoire_count` and `memoire_export`; `destructiveHint=True` on
+  `memoire_remember`, `memoire_penalize`, `memoire_batch_feedback`, `memoire_resolve_conflicts`,
+  `memoire_forget`, `memoire_clear` and `memoire_import`; `idempotentHint=True` on
+  `memoire_forget` and `memoire_clear` only.
+- Tests: `list_tools()` wire tests in `mcp-server` (exact tool set per
+  `MEMOIRE_ENABLE_ADMIN_TOOLS`, exact annotations, camelCase wire keys), and
+  `TestRepeatCallsAcrossReopen` in `bindings/python` (repeat calls against a persistent SQLite
+  file across reopen).
+
+### Changed (MCP server: non-blocking tools, database path resolution)
+- **Tools no longer block the event loop.** Fifteen tools are now `async def` and run the
+  blocking engine call on a worker thread (`anyio.to_thread.run_sync`); `memoire_health` stays
+  synchronous because it never opens a database or loads the model. `@admin_tool` returns an
+  async wrapper for async tools (FastMCP decides sync vs async from the callable it is given).
+  A request cancelled through an anyio cancel scope waits for its worker thread instead of
+  abandoning a half-applied write.
+- **Engine: the GIL is released during native calls** (`src/py_ffi.rs`). `PyMemoire.__new__`
+  (opening a database, which may load or download the embedding model) and every method that
+  goes through `with_inner` run inside `Python::allow_threads`, with the instance mutex taken
+  inside the released section (taking it with the GIL held can deadlock two threads). Concurrent
+  calls on one instance still run one at a time. Panic-to-`MemoireError` conversion already
+  existed in `0.1.1` and is unchanged.
+- **`memoire_status` and `memoire_count` no longer create a database.** When the resolved
+  database file does not exist they return `exists: false` and `total_memories: 0` (and
+  `db_size_bytes: 0` for status) without opening a handle, creating an empty file or loading the
+  embedding model. Both responses gain an `exists` field; existing keys are unchanged. A zero
+  count can therefore mean a wrong path: check `db_path`.
+- **Database path resolution.** `MEMOIRE_DB_PATH` / `MEMOIRE_DB` are trimmed and a blank value
+  counts as unset. A file path is returned absolute with symlinks resolved (so two spellings of
+  one file share one handle and lock, and the existence check and the open agree); `:memory:` is
+  unchanged. Workspace folders sent in `initialize` (`workspaceFolders`, non-standard) are read
+  whether they arrive as dicts or objects, the first usable `file://` folder wins, then
+  `rootUri`, and an unusable folder is skipped rather than ending the search. `file://` URIs in
+  Windows drive (`file://C:/x`), UNC and `localhost` forms are converted correctly. The
+  `.memoire_path` containment check is unchanged.
+
+### Fixed (engine, CI, docs)
+- **Startup schema safety** (`src/store.rs`, `migrations/v2.sql`): `PRAGMA busy_timeout=5000` is
+  now set before `PRAGMA journal_mode=WAL`, so a second opener waits instead of failing
+  immediately. Schema creation, column upgrades and the v2 step run in one `BEGIN IMMEDIATE`
+  transaction, so concurrent openers are serialized and a failed upgrade rolls back instead of
+  leaving a half-upgraded file; v3 and v4 keep their own transactions. Indexes on columns that
+  older databases lack are created by `ensure_quality_columns` once the columns exist. The v2
+  version marker moved to the end of `migrations/v2.sql`. No schema change: `user_version`
+  stays 4.
+- **HNSW rebuild split** (`src/store.rs`): `ensure_embedding_cache` is separate from
+  `prepare_hnsw`, so `max_similarity`, `corroborate_shadow` and `search_plain` load the
+  embedding cache without triggering the HNSW rebuild that every insert forces.
+- **Multi-word polarity terms match whole tokens** (`src/quality.rs`): `do not`, `should not`
+  and `must not` no longer match inside `do nothing`, `should notify` or `undo not`. This
+  changes the heuristic polarity and negation-asymmetry results for such texts; the frozen
+  evaluation was not re-run.
+- **`scripts/download_model.py`** and the `Makefile` model check now use the model the engine
+  reads (`Qdrant/all-MiniLM-L6-v2-onnx`) and the real cache layout (`--cache-dir` > `HF_HOME` >
+  `FASTEMBED_CACHE_DIR` > `./.fastembed_cache`, no `hub/` level); `docs/RELEASE.md` is corrected
+  to match.
+- **CI:** `cargo test --test lifecycle` and `migrations/v4.sql` in the packaged-crate check are
+  now part of `ci.yml`; the `fix/p0-stabilization` push trigger is removed.
+- **Docs:** drift fixed in `README.md` (lexical-contradiction term matching, the durable
+  per-session reinforcement record, the CI test list), `docs/ARCHITECTURE.md` (the maintenance
+  scheduler does not rebuild the HNSW index) and `docs/FFI_GUIDE.md` (example signatures now
+  match `include/memoire.h`: `char*` results are declared `c_void_p` and freed, and
+  `memoire_penalize_if_used` takes an `int64` array and returns JSON). The header itself is
+  unchanged.
+
+### Changed (release workflow)
+- `.github/workflows/release.yml` gained manually gated PyPI Trusted Publishing (OIDC) jobs. On
+  a `v*` tag, `publish-pypi-engine` publishes the `memoire-engine` wheels and waits for PyPI's
+  JSON API, then `publish-pypi-mcp` publishes `memoire-mcp`, both in the protected `pypi`
+  environment (required reviewer, `v*` tag rule). `workflow_dispatch` runs never publish.
+  `crates.io` and the Official MCP Registry remain manual steps.
+
+### Security / dependencies
+- `dashboard` (experimental, local-only): `cross-spawn` `7.0.6` -> `7.1.2` in
+  `dashboard/package-lock.json`.
 
 ## [0.1.1] — 2026-11-29
 

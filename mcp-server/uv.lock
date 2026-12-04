@@ -393,7 +393,7 @@ wheels = [
 
 [[package]]
 name = "memoire-engine"
-version = "0.1.1"
+version = "0.1.2"
 source = { editable = "../bindings/python" }
 
 [package.metadata]
@@ -407,9 +407,10 @@ provides-extras = ["dev", "langchain", "llama-index"]
 
 [[package]]
 name = "memoire-mcp"
-version = "0.1.1"
+version = "0.1.2"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "mcp", extra = ["cli"] },
     { name = "memoire-engine" },
     { name = "pydantic" },
@@ -422,6 +423,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4,<5" },
     { name = "mcp", extras = ["cli"], specifier = ">=1.30.0,<2" },
     { name = "memoire-engine", editable = "../bindings/python" },
     { name = "pydantic", specifier = ">=2,<3" },

@@ -3,7 +3,7 @@
 Python bindings for the Memoire semantic memory engine, built as a PyO3
 extension with maturin. Import name: `memoire_engine`.
 
-`memoire-engine` `0.1.1` is on PyPI as prebuilt `cp310-abi3` wheels for Linux `x86_64`
+`memoire-engine` `0.1.2` is on PyPI as prebuilt `cp310-abi3` wheels for Linux `x86_64`
 (`manylinux_2_28`), macOS `arm64` and Windows `x86_64` (Python 3.10+). There is no sdist. The
 import name is `memoire_engine`; the unrelated PyPI project `memoire` is a different package, so
 do not install it expecting this one.
