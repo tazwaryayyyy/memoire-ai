@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+DEFAULT_USER_AGENT = "memoire-eval/0.1"
 MIN_RECOMMENDED_MAX_TOKENS = 2048  # thinking tokens can count inside max_tokens
 RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 
@@ -85,6 +86,7 @@ class OpenAICompatClient:
         base_backoff: float = 2.0,
         max_backoff: float = 120.0,
         timeout: float = 120.0,
+        user_agent: str = DEFAULT_USER_AGENT,
         transport: Transport = urllib_transport,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
@@ -95,7 +97,7 @@ class OpenAICompatClient:
         self._key = api_key
         self.temperature, self.max_tokens, self.send_api_seed = temperature, max_tokens, send_api_seed
         self.max_retries, self.base_backoff, self.max_backoff = max_retries, base_backoff, max_backoff
-        self.timeout = timeout
+        self.timeout, self.user_agent = timeout, user_agent
         self._transport, self._clock, self._sleep = transport, clock, sleep
         self._rng = rng or random.Random()
         self.limiter = RateLimiter(rpm, clock=clock, sleep=sleep)
@@ -123,7 +125,7 @@ class OpenAICompatClient:
         if self.send_api_seed and seed is not None:
             payload["seed"] = seed
         body = json.dumps(payload).encode("utf-8")
-        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self._key}"}
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self._key}", "User-Agent": self.user_agent}
 
         last = "no attempt made"
         for attempt in range(self.max_retries + 1):
