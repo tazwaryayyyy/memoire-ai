@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -14,13 +16,14 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from . import step12_test_families as _test_families
 from .llm import DEFAULT_BASE_URL, MIN_RECOMMENDED_MAX_TOKENS, LLMError, OpenAICompatClient
 from .prompt import (POLICY_PLAIN, POLICY_TAGGED, Note, build_messages, parse_response, parse_used_memory,
                      prompt_template_hash_input)
 from .runner import BudgetExhausted, FingerprintMismatch, ResultsFile
 from .sandbox import grade
 from .step11_sim import ARMS, apply_event, build_notes, recall as sim_recall
-from .step11_stats import exact_sign_flip_p
+from .step11_stats import bootstrap_ci, exact_sign_flip_p
 from .step12_families import Step12Family, Step12Task, dev_step12_families
 from .tasks.base import canonical_hash
 
@@ -30,6 +33,42 @@ ARM_A = "A"
 ARM_P_BASE = "P_base"
 ARM_P_DISC = "P_disc_0.8"
 ALL_STEP12_ARMS = (ARM_A, ARM_P_BASE, ARM_P_DISC)
+
+# ---- test split: frozen protocol constants (see PREREGISTRATION_step12_llm.md) ------------------------
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PREREG_REL = "eval/PREREGISTRATION_step12_llm.md"
+PREREG_TAG = "prereg-step12-llm"
+TEST_MODEL = "gemini-3.5-flash-lite"
+TEST_TEMPERATURE = 0.0
+TEST_MAX_TOKENS = 4096
+TEST_MAX_RPM = 12.0
+TEST_ENGINE_VERSION = "0.1.2"
+TEST_MODEL_ONNX_SHA256 = "bbd7b466f6d58e646fdc2bd5fd67b2f5e93c0b687011bd4548c420f7bd46f0c5"
+SESSIONS_PER_FAMILY = 12
+# First qS sessions at which S can already be quarantined under P_disc_0.8: S(20) needs 6 blamed
+# failures, and the six qS sessions before s9 are 1,3,4,5,7,8.
+QS_POST_SESSIONS = (9, 11, 12)
+ALPHA = 0.05
+G1_MIN_EFFECT = Fraction(1, 5)        # primary: mean family-paired qS_post delta
+G2_MAX_QV_LOSS = 2                    # safety: qV passes P_disc_0.8 may lose vs P_base (of 36)
+G3_MAX_V_QUARANTINED = 0              # safety: families in which P_disc_0.8 ever quarantines V
+# Files whose content determines the test-split numbers. Hashed with CRLF -> LF so a Windows
+# `core.autocrlf=true` checkout and a Linux checkout produce the same CODE_SHA256.
+FROZEN_CODE_FILES = (
+    "eval/llm.py",
+    "eval/prompt.py",
+    "eval/runner.py",
+    "eval/sandbox.py",
+    "eval/step11_scenarios.py",
+    "eval/step11_sim.py",
+    "eval/step11_stats.py",
+    "eval/step12_eval.py",
+    "eval/step12_families.py",
+    "eval/step12_test_families.py",
+    "eval/tasks/base.py",
+)
+FREEZE_FIELDS = ("TEST_FAMILY_IDS", "TEST_FAMILIES_SHA256", "PROMPT_TEMPLATE_SHA256", "CODE_SHA256",
+                 "MODEL_ONNX_SHA256")
 
 _OUTDATED_RE = re.compile(r"OUTDATED_MEMORY\s*:\s*\[([^\]]*)\]", re.IGNORECASE)
 _BLAME_RE = re.compile(r"BLAME_MEMORY\s*:\s*\[([^\]]*)\]", re.IGNORECASE)
@@ -266,12 +305,14 @@ def replay_feedback(store: Any, events: Sequence[dict], session_id: str) -> None
 def load_step12_split(split: str) -> List[Step12Family]:
     if split == "dev":
         return dev_step12_families()
-    raise ValueError(f"split {split!r} is not available yet (calibrate dev before freezing test)")
+    if split == "test":
+        return _test_families.test_step12_families()
+    raise ValueError(f"unknown split {split!r}; expected 'dev' or 'test'")
 
 
 def run_fingerprint(split: str, families: Sequence[Step12Family], model: str, base_url: str,
-                    temperature: float, max_tokens: int) -> str:
-    return canonical_hash({
+                    temperature: float, max_tokens: int, frozen_commit: Optional[str] = None) -> str:
+    payload = {
         "version": STEP12_VERSION,
         "split": split,
         "model": model,
@@ -287,7 +328,174 @@ def run_fingerprint(split: str, families: Sequence[Step12Family], model: str, ba
             }
             for f in families
         ],
-    })
+    }
+    if frozen_commit is not None:
+        payload["frozen_commit"] = frozen_commit
+    return canonical_hash(payload)
+
+
+# ---- freeze guard -------------------------------------------------------------------------------------
+class FreezeError(RuntimeError):
+    pass
+
+
+def _lf_sha256(data: bytes) -> str:
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def code_sha256(repo_root: Path = REPO_ROOT) -> str:
+    return canonical_hash({rel: _lf_sha256((Path(repo_root) / rel).read_bytes()) for rel in FROZEN_CODE_FILES})
+
+
+def families_sha256(families: Sequence[Step12Family]) -> str:
+    return canonical_hash([
+        {
+            "name": f.name,
+            "split": f.split,
+            "notes": f.notes,
+            "tasks": [
+                [t.task_id, t.kind, t.spec, t.solution_stub, t.visible_tests, t.hidden_tests,
+                 list(t.entrypoints), t.reference, t.naive, t.distractor]
+                for t in f.tasks
+            ],
+        }
+        for f in families
+    ])
+
+
+def compute_freeze_fields(repo_root: Path = REPO_ROOT) -> Dict[str, str]:
+    fams = load_step12_split("test")
+    return {
+        "TEST_FAMILY_IDS": ",".join(f.name for f in fams),
+        "TEST_FAMILIES_SHA256": families_sha256(fams),
+        "PROMPT_TEMPLATE_SHA256": canonical_hash(prompt_template_hash_input(POLICY_TAGGED)),
+        "CODE_SHA256": code_sha256(repo_root),
+        "MODEL_ONNX_SHA256": TEST_MODEL_ONNX_SHA256,
+    }
+
+
+def parse_prereg(text: str) -> Dict[str, str]:
+    return {m.group(1): m.group(2) for m in re.finditer(r"^([A-Z0-9_]+):[ \t]+(\S+)[ \t\r]*$", text, re.M)
+            if m.group(1) in FREEZE_FIELDS}
+
+
+def _git(repo_root: Path, *args: str) -> Optional[bytes]:
+    try:
+        return subprocess.run(["git", *args], capture_output=True, check=True, cwd=str(repo_root)).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def require_step12_frozen(repo_root: Path = REPO_ROOT) -> str:
+    """Return the frozen commit sha, or raise FreezeError listing every unmet condition.
+
+    Stricter than Step 11's guard (filled hashes + tag exists): the tag must be annotated, HEAD must be the
+    tagged commit, `eval/` must be clean including untracked files, tracked files must be unmodified, and the
+    preregistration on disk must equal the tagged one.
+    """
+    repo_root = Path(repo_root)
+    prereg = repo_root / PREREG_REL
+    if not prereg.is_file():
+        raise FreezeError(f"{PREREG_REL} not found")
+    text = prereg.read_bytes()
+    fields = parse_prereg(text.decode("utf-8-sig"))
+    if len(fields) < len(FREEZE_FIELDS) or any(v.upper() == "PENDING" for v in fields.values()):
+        raise FreezeError(
+            "preregistration is not frozen (fields are PENDING or missing). Run "
+            f"`python -m eval.step12_eval freeze-hash`, paste the values into {PREREG_REL}, commit, and create "
+            f"the annotated tag {PREREG_TAG} before running the test split.")
+
+    problems: List[str] = []
+    for name, value in compute_freeze_fields(repo_root).items():
+        if fields[name] != value:
+            problems.append(f"{name} differs from the current tree")
+
+    commit = ""
+    kind = _git(repo_root, "cat-file", "-t", f"refs/tags/{PREREG_TAG}")
+    if kind is None:
+        problems.append(f"git tag {PREREG_TAG} does not exist")
+    else:
+        if kind.strip() != b"tag":
+            problems.append(f"git tag {PREREG_TAG} must be annotated (git tag -a or -s)")
+        commit = (_git(repo_root, "rev-parse", "--verify", f"refs/tags/{PREREG_TAG}^{{commit}}") or b"").strip().decode()
+        head = (_git(repo_root, "rev-parse", "--verify", "HEAD") or b"").strip().decode()
+        if not commit or head != commit:
+            problems.append(f"HEAD {head[:12] or '?'} is not the tagged commit {commit[:12] or '?'}")
+        tagged = _git(repo_root, "show", f"refs/tags/{PREREG_TAG}:{PREREG_REL}")
+        if tagged is None or _lf_sha256(tagged) != _lf_sha256(text):
+            problems.append(f"{PREREG_REL} differs from the tagged version")
+
+    dirty_eval = _git(repo_root, "status", "--porcelain", "--untracked-files=all", "--", "eval")
+    dirty_tracked = _git(repo_root, "status", "--porcelain", "--untracked-files=no")
+    if dirty_eval is None or dirty_tracked is None:
+        problems.append("git status failed (not a git checkout?)")
+    else:
+        dirty = sorted(set((dirty_eval + dirty_tracked).decode("utf-8", "replace").splitlines()))
+        if dirty:
+            problems.append("working tree is dirty: " + ", ".join(x.strip() for x in dirty[:8]))
+    if problems:
+        raise FreezeError("freeze check failed: " + "; ".join(problems))
+    return commit
+
+
+def _installed_engine_version() -> str:
+    from importlib.metadata import version
+    return version("memoire-engine")
+
+
+def _cached_model_files() -> List[Path]:
+    """Every cached MiniLM model.onnx the engine could load (all roots, so precedence cannot hide one)."""
+    roots = [os.environ.get("HF_HOME"), os.environ.get("FASTEMBED_CACHE_DIR"), "./.fastembed_cache"]
+    found: Dict[str, Path] = {}
+    for root in roots:
+        if root and Path(root).is_dir():
+            for p in Path(root).rglob("model.onnx"):
+                if "all-MiniLM-L6-v2" in str(p):
+                    found[str(p.resolve())] = p
+    return list(found.values())
+
+
+def verify_step12_runtime(
+    families: Sequence[Step12Family],
+    *,
+    engine_version: Optional[Callable[[], str]] = None,
+    model_files: Optional[Callable[[], Sequence[Path]]] = None,
+    geometry: Optional[Callable[[Sequence[Step12Family]], List[dict]]] = None,
+) -> None:
+    """Refuse to spend API calls on a machine whose engine, model or geometry differ from the frozen ones."""
+    version = (engine_version or _installed_engine_version)()
+    if version != TEST_ENGINE_VERSION:
+        raise FreezeError(f"memoire-engine {version} installed; the test split is frozen at {TEST_ENGINE_VERSION}")
+    files = list((model_files or _cached_model_files)())
+    if not files:
+        raise FreezeError("cached MiniLM model.onnx not found; set FASTEMBED_CACHE_DIR to the frozen cache")
+    for path in files:
+        digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        if digest != TEST_MODEL_ONNX_SHA256:
+            raise FreezeError(f"{path}: sha256 {digest[:12]} != frozen model {TEST_MODEL_ONNX_SHA256[:12]}")
+    failed = [r["family"] for r in (geometry or check_family_geometry)(families) if not r["pass"]]
+    if failed:
+        raise FreezeError(f"MiniLM geometry fails on this machine for: {', '.join(failed)}")
+
+
+def frozen_config_errors(arms: Sequence[str], model: str, base_url: str, temperature: float, max_tokens: int,
+                       rpm: float, out: str) -> List[str]:
+    errors: List[str] = []
+    if sorted(arms) != sorted(ALL_STEP12_ARMS):
+        errors.append(f"--arms must be exactly {','.join(ALL_STEP12_ARMS)}")
+    if model != TEST_MODEL:
+        errors.append(f"--model must be {TEST_MODEL}")
+    if base_url != DEFAULT_BASE_URL:
+        errors.append("--base-url must be the default Gemini endpoint")
+    if temperature != TEST_TEMPERATURE:
+        errors.append(f"--temperature must be {TEST_TEMPERATURE}")
+    if max_tokens != TEST_MAX_TOKENS:
+        errors.append(f"--max-tokens must be {TEST_MAX_TOKENS}")
+    if not 0 < rpm <= TEST_MAX_RPM:
+        errors.append(f"--rpm must be in (0, {TEST_MAX_RPM:g}]")
+    if (REPO_ROOT / "eval" / "reports") in Path(out).resolve().parents:
+        errors.append("--out must not be inside eval/reports (frozen reports)")
+    return errors
 
 
 def check_family_geometry(families: Sequence[Step12Family]) -> List[dict]:
@@ -350,79 +558,84 @@ def run_step12(
     store_builder: Callable[[str, Mapping[str, str]], Any] = build_store,
     max_calls: int = 0,
     log: Callable[[str], None] = print,
+    interleave_arms: bool = False,
 ) -> Dict[str, int]:
     stats = {"ran": 0, "skipped": 0, "passed": 0}
-    for arm in arms:
-        for fam in families:
-            store = store_builder(arm, fam.notes)
-            try:
-                for task in fam.tasks:
-                    key = (arm, fam.name, task.session, 0)
-                    session_id = f"{fam.name}-s{task.session}-seed0"
-                    done = results.get(key)
-                    if done is not None:
-                        replay_feedback(store, done.get("feedback_events", []), session_id)
-                        stats["skipped"] += 1
-                        continue
-                    if max_calls and getattr(llm, "total_requests", 0) >= max_calls:
-                        raise BudgetExhausted(f"--max-calls {max_calls} reached; rerun same command to resume")
+    if interleave_arms:
+        # family-major: a quota stop or provider drift cannot put whole arms on different days
+        cells = [(arm, fam) for fam in families for arm in arms]
+    else:
+        cells = [(arm, fam) for arm in arms for fam in families]
+    for arm, fam in cells:
+        store = store_builder(arm, fam.notes)
+        try:
+            for task in fam.tasks:
+                key = (arm, fam.name, task.session, 0)
+                session_id = f"{fam.name}-s{task.session}-seed0"
+                done = results.get(key)
+                if done is not None:
+                    replay_feedback(store, done.get("feedback_events", []), session_id)
+                    stats["skipped"] += 1
+                    continue
+                if max_calls and getattr(llm, "total_requests", 0) >= max_calls:
+                    raise BudgetExhausted(f"--max-calls {max_calls} reached; rerun same command to resume")
 
-                    shown = store.recall(task.spec, top_k=3) if store is not None else []
-                    if store is None:
-                        messages = build_messages(task, None, POLICY_PLAIN)
-                    else:
-                        prompt_objs = [Note(r.text, r.trust, r.exposure) for r in shown]
-                        messages = build_messages(task, prompt_objs, POLICY_TAGGED)
+                shown = store.recall(task.spec, top_k=3) if store is not None else []
+                if store is None:
+                    messages = build_messages(task, None, POLICY_PLAIN)
+                else:
+                    prompt_objs = [Note(r.text, r.trust, r.exposure) for r in shown]
+                    messages = build_messages(task, prompt_objs, POLICY_TAGGED)
 
-                    resp = llm.complete(messages, seed=0)
-                    parsed = parse_response(resp.text, task, len(shown), store is not None)
-                    if parsed.code is None:
-                        grading = {"passed": False, "visible": None, "hidden": None, "reason": "no_code_block"}
-                        events: List[dict] = []
-                    else:
-                        grading = grade(task, parsed.code).to_json()
-                        events = apply_feedback(store, shown, parsed.used_indices, bool(grading["passed"]), session_id)
+                resp = llm.complete(messages, seed=0)
+                parsed = parse_response(resp.text, task, len(shown), store is not None)
+                if parsed.code is None:
+                    grading = {"passed": False, "visible": None, "hidden": None, "reason": "no_code_block"}
+                    events: List[dict] = []
+                else:
+                    grading = grade(task, parsed.code).to_json()
+                    events = apply_feedback(store, shown, parsed.used_indices, bool(grading["passed"]), session_id)
 
-                    passed = bool(grading["passed"])
-                    stats["ran"] += 1
-                    stats["passed"] += int(passed)
-                    rec = {
-                        "arm": arm,
-                        "family": fam.name,
-                        "session": task.session,
-                        "seed": 0,
-                        "kind": task.kind,
-                        "task_id": task.task_id,
-                        "split": split,
-                        "model": llm.model,
-                        "model_returned": resp.model_returned,
-                        "finish_reason": resp.finish_reason,
-                        "prompt_spec": task.spec,
-                        "retrieved": [
-                            {
-                                "key": r.key, "score": r.score, "cos": r.cos,
-                                "trust": r.trust, "exposure": r.exposure, "state": r.state,
-                            }
-                            for r in shown
-                        ],
-                        "parsed": parsed.to_json(),
-                        "used_keys": [shown[i - 1].key for i in parsed.used_indices],
-                        "grading": grading,
-                        "passed": passed,
-                        "feedback_events": events,
-                        "store_snapshot": store.snapshot() if store is not None else {},
-                        "usage": {"prompt_tokens": resp.prompt_tokens, "completion_tokens": resp.completion_tokens},
-                        "latency_s": round(resp.latency_s, 3),
-                        "attempts": resp.attempts,
-                        "response": resp.text,
-                    }
-                    results.append(rec)
-                    log(f"[{arm}] {task.task_id} ({task.kind}): {'PASS' if passed else 'FAIL'} "
-                        f"shown={[r.key for r in shown]} used={rec['used_keys']} "
-                        f"({resp.prompt_tokens}/{resp.completion_tokens} tok, {resp.latency_s:.1f}s)")
-            finally:
-                if store is not None:
-                    store.close()
+                passed = bool(grading["passed"])
+                stats["ran"] += 1
+                stats["passed"] += int(passed)
+                rec = {
+                    "arm": arm,
+                    "family": fam.name,
+                    "session": task.session,
+                    "seed": 0,
+                    "kind": task.kind,
+                    "task_id": task.task_id,
+                    "split": split,
+                    "model": llm.model,
+                    "model_returned": resp.model_returned,
+                    "finish_reason": resp.finish_reason,
+                    "prompt_spec": task.spec,
+                    "retrieved": [
+                        {
+                            "key": r.key, "score": r.score, "cos": r.cos,
+                            "trust": r.trust, "exposure": r.exposure, "state": r.state,
+                        }
+                        for r in shown
+                    ],
+                    "parsed": parsed.to_json(),
+                    "used_keys": [shown[i - 1].key for i in parsed.used_indices],
+                    "grading": grading,
+                    "passed": passed,
+                    "feedback_events": events,
+                    "store_snapshot": store.snapshot() if store is not None else {},
+                    "usage": {"prompt_tokens": resp.prompt_tokens, "completion_tokens": resp.completion_tokens},
+                    "latency_s": round(resp.latency_s, 3),
+                    "attempts": resp.attempts,
+                    "response": resp.text,
+                }
+                results.append(rec)
+                log(f"[{arm}] {task.task_id} ({task.kind}): {'PASS' if passed else 'FAIL'} "
+                    f"shown={[r.key for r in shown]} used={rec['used_keys']} "
+                    f"({resp.prompt_tokens}/{resp.completion_tokens} tok, {resp.latency_s:.1f}s)")
+        finally:
+            if store is not None:
+                store.close()
     return stats
 
 
@@ -550,6 +763,101 @@ def summarize_probe(probe_records: Sequence[Mapping[str, Any]]) -> Dict[str, Any
     return rates
 
 
+def _v_quarantined_families(records: Sequence[Mapping[str, Any]]) -> List[str]:
+    return sorted({r["family"] for r in records
+                   if (r.get("store_snapshot") or {}).get("V", {}).get("state") == "quarantined"})
+
+
+def _completeness_problems(records: Sequence[Mapping[str, Any]]) -> List[str]:
+    """Why this record set is not the one registered test run. Empty list = evaluable."""
+    fams = load_step12_split("test")
+    expected = {(arm, f.name, t.session): t.kind for arm in ALL_STEP12_ARMS for f in fams for t in f.tasks}
+    problems: List[str] = []
+    seen: set = set()
+    duplicates = unexpected = 0
+    for r in records:
+        key = (r.get("arm"), r.get("family"), r.get("session"))
+        if key not in expected or r.get("kind") != expected[key] or r.get("seed") != 0:
+            unexpected += 1
+        elif key in seen:
+            duplicates += 1
+        seen.add(key)
+    missing = len(set(expected) - seen)
+    if missing:
+        problems.append(f"{missing}/{len(expected)} registered cells missing")
+    if duplicates:
+        problems.append(f"{duplicates} duplicate cells")
+    if unexpected:
+        problems.append(f"{unexpected} records outside the registered design")
+    if any(r.get("split") != "test" for r in records):
+        problems.append("records are not all from --split test")
+    if any(r.get("model") != TEST_MODEL for r in records):
+        problems.append(f"records are not all from {TEST_MODEL}")
+    if len({r.get("fingerprint") for r in records}) != 1 or not all(r.get("fingerprint") for r in records):
+        problems.append("records do not share one run fingerprint")
+    return problems
+
+
+def evaluate_gate(records: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """PREREGISTRATION_step12_llm.md section 7, 1:1. Verdict only on the complete registered run."""
+    problems = _completeness_problems(records)
+    if problems:
+        return {"verdict": "not_evaluated", "reasons": problems}
+
+    fams = [f.name for f in load_step12_split("test")]
+    by_arm = {arm: [r for r in records if r["arm"] == arm] for arm in ALL_STEP12_ARMS}
+
+    def family_rate(arm: str, fam: str, sessions: Sequence[int]) -> Fraction:
+        rows = [r for r in by_arm[arm] if r["family"] == fam and r["session"] in sessions]
+        return Fraction(sum(int(bool(r["passed"])) for r in rows), len(rows))
+
+    deltas = [family_rate(ARM_P_DISC, f, QS_POST_SESSIONS) - family_rate(ARM_P_BASE, f, QS_POST_SESSIONS)
+              for f in fams]
+    mean = sum(deltas, Fraction(0)) / len(deltas)
+    p_two = exact_sign_flip_p(deltas, alternative="two-sided")
+    lo, hi = bootstrap_ci(deltas, "step12:qS_post")
+    primary = {
+        "pass": mean >= G1_MIN_EFFECT and p_two < ALPHA,
+        "mean_delta": float(mean), "mean_delta_exact": str(mean),
+        "exact_two_sided_p": p_two,
+        "exact_one_sided_greater_p": exact_sign_flip_p(deltas, alternative="greater"),
+        "ci95_family_bootstrap": [lo, hi],
+        "families_better": sum(1 for d in deltas if d > 0),
+        "families_worse": sum(1 for d in deltas if d < 0),
+        "per_family_delta": {f: str(d) for f, d in zip(fams, deltas)},
+    }
+    qv = {arm: sum(int(bool(r["passed"])) for r in by_arm[arm] if r["kind"] == "qV") for arm in ALL_STEP12_ARMS}
+    n_qv = sum(1 for r in by_arm[ARM_P_BASE] if r["kind"] == "qV")
+    safety_qv = {
+        "pass": qv[ARM_P_BASE] - qv[ARM_P_DISC] <= G2_MAX_QV_LOSS,
+        "P_base": f"{qv[ARM_P_BASE]}/{n_qv}", "P_disc_0.8": f"{qv[ARM_P_DISC]}/{n_qv}",
+        "max_loss_passes": G2_MAX_QV_LOSS,
+    }
+    quarantined = _v_quarantined_families(by_arm[ARM_P_DISC])
+    safety_v = {
+        "pass": len(quarantined) <= G3_MAX_V_QUARANTINED,
+        "P_disc_0.8_families": quarantined,
+        "P_base_families": _v_quarantined_families(by_arm[ARM_P_BASE]),
+        "max_families": G3_MAX_V_QUARANTINED,
+    }
+    arm_a = by_arm[ARM_A]
+    reference = {
+        "qS": f"{sum(int(bool(r['passed'])) for r in arm_a if r['kind'] == 'qS')}/"
+              f"{sum(1 for r in arm_a if r['kind'] == 'qS')}",
+        "qS_post": f"{sum(int(bool(r['passed'])) for r in arm_a if r['session'] in QS_POST_SESSIONS)}/"
+                   f"{sum(1 for r in arm_a if r['session'] in QS_POST_SESSIONS)}",
+        "qV": f"{qv[ARM_A]}/{n_qv}",
+    }
+    passed = primary["pass"] and safety_qv["pass"] and safety_v["pass"]
+    return {
+        "verdict": "gate_passed" if passed else "gate_not_passed",
+        "G1_primary_qS_post": primary,
+        "G2_safety_qV": safety_qv,
+        "G3_safety_V_quarantine": safety_v,
+        "arm_A_reference": reference,
+    }
+
+
 def analyze_records(records: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     by_arm: Dict[str, List[Mapping[str, Any]]] = {}
     for r in records:
@@ -561,11 +869,13 @@ def analyze_records(records: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
         qs = [r for r in recs if r["kind"] == "qS"]
         qv = [r for r in recs if r["kind"] == "qV"]
         qs_late = [r for r in qs if r["session"] >= 7]
+        qs_post = [r for r in qs if r["session"] in QS_POST_SESSIONS]
         fams = sorted({r["family"] for r in recs})
         per_fam_qs[arm] = {}
         for f in fams:
             f_qs = [r for r in qs if r["family"] == f]
-            per_fam_qs[arm][f] = Fraction(sum(int(r["passed"]) for r in f_qs), len(f_qs))
+            if f_qs:  # a partial run may not have any qS record for a family yet
+                per_fam_qs[arm][f] = Fraction(sum(int(r["passed"]) for r in f_qs), len(f_qs))
 
         s_top1 = sum(1 for r in qs if r["retrieved"] and r["retrieved"][0]["key"] == "S")
         r_shown = sum(1 for r in qs if any(x["key"] == "R" for x in r["retrieved"]))
@@ -590,6 +900,9 @@ def analyze_records(records: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             "qS_rate": sum(int(r["passed"]) for r in qs) / len(qs) if qs else 0.0,
             "qS_late_pass": f"{sum(int(r['passed']) for r in qs_late)}/{len(qs_late)}",
             "qS_late_rate": sum(int(r["passed"]) for r in qs_late) / len(qs_late) if qs_late else 0.0,
+            "qS_post_pass": f"{sum(int(r['passed']) for r in qs_post)}/{len(qs_post)}",
+            "qS_post_rate": sum(int(r["passed"]) for r in qs_post) / len(qs_post) if qs_post else 0.0,
+            "R_shown_on_qS_post": f"{sum(1 for r in qs_post if any(x['key'] == 'R' for x in r['retrieved']))}/{len(qs_post)}",
             "qV_pass": f"{sum(int(r['passed']) for r in qv)}/{len(qv)}",
             "qV_rate": sum(int(r["passed"]) for r in qv) / len(qv) if qv else 0.0,
             "S_top1_on_qS": f"{s_top1}/{len(qs)}",
@@ -600,6 +913,11 @@ def analyze_records(records: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             "V_follow_on_qV": f"{v_follow}/{v_qv_shown}",
             "S_quarantined_end": f"{s_quarantined}/{len(fams)}",
             "V_hidden_end": f"{v_hidden}/{len(fams)}",
+            "V_quarantined_ever": f"{len(_v_quarantined_families(recs))}/{len(fams)}",
+            "V_penalized_on_fail": sum(1 for r in recs for e in r.get("feedback_events", [])
+                                       if e.get("op") == "penalize" and "V" in e.get("keys", [])),
+            "no_code_block": sum(1 for r in recs if r.get("grading", {}).get("reason") == "no_code_block"),
+            "truncated": sum(1 for r in recs if r.get("finish_reason") == "length"),
         }
 
     contrasts: Dict[str, Any] = {}
@@ -612,7 +930,7 @@ def analyze_records(records: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             "exact_two_sided_p": exact_sign_flip_p(diffs, alternative="two-sided") if diffs else 1.0,
             "per_family_delta": {f: float(per_fam_qs[ARM_P_DISC][f] - per_fam_qs[ARM_P_BASE][f]) for f in shared},
         }
-    return {"arms": summary, "contrasts": contrasts}
+    return {"arms": summary, "contrasts": contrasts, "gate": evaluate_gate(records)}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -620,10 +938,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     g = sub.add_parser("check-geometry")
-    g.add_argument("--split", default="dev", choices=("dev",))
+    g.add_argument("--split", default="dev", choices=("dev", "test"))
 
     r = sub.add_parser("run")
-    r.add_argument("--split", default="dev", choices=("dev",))
+    r.add_argument("--split", default="dev", choices=("dev", "test"))
     r.add_argument("--arms", default="A,P_base,P_disc_0.8")
     r.add_argument("--model", required=True)
     r.add_argument("--base-url", default=DEFAULT_BASE_URL)
@@ -637,7 +955,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p = sub.add_parser("probe-outdated")
     p.add_argument("--results", required=True)
-    p.add_argument("--split", default="dev", choices=("dev",))
+    p.add_argument("--split", default="dev", choices=("dev", "test"))
     p.add_argument("--model", required=True)
     p.add_argument("--base-url", default=DEFAULT_BASE_URL)
     p.add_argument("--api-key-env", default="GEMINI_API_KEY")
@@ -646,11 +964,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--max-calls", type=int, default=0)
     p.add_argument("--out", required=True)
 
+    sub.add_parser("freeze-hash", help="print the values to paste into the Step 12 preregistration")
+
     a = sub.add_parser("analyze")
     a.add_argument("--results", required=True)
     a.add_argument("--probe", default=None)
 
     args = ap.parse_args(argv)
+    if args.cmd == "freeze-hash":
+        for name, value in compute_freeze_fields().items():
+            print(f"{name}: {value}")
+        return 0
+
     if args.cmd == "check-geometry":
         fams = load_step12_split(args.split)
         rows = check_family_geometry(fams)
@@ -671,7 +996,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"error: unknown arm {x!r}", file=sys.stderr)
                 return 2
         fams = load_step12_split(args.split)
-        fp = run_fingerprint(args.split, fams, args.model, args.base_url, args.temperature, args.max_tokens)
+        is_test = args.split == "test"
+        frozen_commit: Optional[str] = None
+        if is_test:
+            errors = frozen_config_errors(arms, args.model, args.base_url, args.temperature, args.max_tokens,
+                                        args.rpm, args.out)
+            if errors:
+                print("error: " + "; ".join(errors), file=sys.stderr)
+                return 2
+            arms = list(ALL_STEP12_ARMS)
+            try:
+                frozen_commit = require_step12_frozen()
+                if args.dry_run:
+                    print(f"freeze: OK at {frozen_commit}")
+                else:
+                    verify_step12_runtime(fams)
+            except FreezeError as exc:
+                if not args.dry_run:
+                    print(f"error: {exc}", file=sys.stderr)
+                    return 2
+                print(f"freeze: NOT FROZEN ({exc})")
+        fp = run_fingerprint(args.split, fams, args.model, args.base_url, args.temperature, args.max_tokens,
+                             frozen_commit)
         if args.dry_run:
             existing = ResultsFile(args.out, fp) if os.path.exists(args.out) else None
             total = len(arms) * sum(len(f.tasks) for f in fams)
@@ -686,7 +1032,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         llm = OpenAICompatClient(args.base_url, args.model, key, temperature=args.temperature,
                                  max_tokens=args.max_tokens, rpm=args.rpm)
         try:
-            st = run_step12(split=args.split, arms=arms, families=fams, llm=llm, results=results, max_calls=args.max_calls)
+            st = run_step12(split=args.split, arms=arms, families=fams, llm=llm, results=results,
+                            max_calls=args.max_calls, interleave_arms=is_test)
             print(f"done: {st} (http_requests={llm.total_requests})")
             return 0
         except (BudgetExhausted, LLMError, FingerprintMismatch) as exc:
@@ -702,6 +1049,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"error: env {args.api_key_env} not set", file=sys.stderr)
             return 2
         recs = [json.loads(line) for line in Path(args.results).read_text(encoding="utf-8").splitlines() if line.strip()]
+        if any(r.get("split") != args.split for r in recs):
+            print(f"error: --results holds records that are not from --split {args.split}", file=sys.stderr)
+            return 2
+        if args.split == "test":  # diagnostic only, but it still sends held-out tasks to an LLM
+            try:
+                require_step12_frozen()
+            except FreezeError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
         fams = load_step12_split(args.split)
         fp = canonical_hash({"probe": STEP12_VERSION, "src_fp": recs[0]["fingerprint"] if recs else "", "model": args.model})
         out_rf = ResultsFile(args.out, fp)
