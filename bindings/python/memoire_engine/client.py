@@ -84,8 +84,15 @@ class Memoire:
     """
     Local-first semantic memory engine for AI coding agents.
 
-    Thread safety: each Memoire instance is NOT thread-safe. Create one instance
-    per thread, or protect concurrent access with a threading.Lock.
+    Thread safety: one instance may be shared by several threads without a lock of
+    your own. The native handle keeps the engine behind an internal mutex, so
+    concurrent calls on one instance run one at a time (they are serialized, not
+    parallel), and it releases the GIL for the whole call, so other Python threads,
+    including an asyncio event loop, keep running meanwhile. Separate instances run in
+    parallel; in one process they share a single embedding model. Several instances or
+    processes may open the same database file; a call sees every change the others
+    committed before it started. ``close()`` may race with calls on other threads: each such call either
+    finishes on the native handle or raises ``MemoireError`` ("closed").
 
     Context manager:
         with Memoire("agent.db") as m:
@@ -165,9 +172,13 @@ class Memoire:
         self.close()
 
     def __repr__(self) -> str:
-        if self._impl is None:
+        impl = getattr(self, "_impl", None)
+        if impl is None:
             return "Memoire(closed)"
-        return f"Memoire(count={self.count()})"
+        try:
+            return f"Memoire(count={impl.count()})"
+        except Exception:  # repr() must not raise
+            return "Memoire(count=?)"
 
     def remember(self, content: str) -> int:
         """
@@ -181,13 +192,13 @@ class Memoire:
             exact-duplicate chunks, or for chunks rejected at ingestion. Use
             :meth:`remember_ids` if you need the ids of what was stored.
         """
-        self._check_open()
+        impl = self._native()
         if not isinstance(content, str):
             raise TypeError(f"content must be str, got {type(content).__name__}")
         if not content.strip():
             return 0
         try:
-            return self._impl.remember(content)
+            return impl.remember(content)
         except Exception as e:
             raise MemoireError(f"remember() failed: {e}") from e
 
@@ -207,13 +218,13 @@ class Memoire:
             memory (the existing id is not returned) or is rejected at
             ingestion. Blank input returns ``[]``.
         """
-        self._check_open()
+        impl = self._native()
         if not isinstance(content, str):
             raise TypeError(f"content must be str, got {type(content).__name__}")
         if not content.strip():
             return []
         try:
-            return list(self._impl.remember_ids(content))
+            return list(impl.remember_ids(content))
         except Exception as e:
             raise MemoireError(f"remember_ids() failed: {e}") from e
 
@@ -231,13 +242,13 @@ class Memoire:
         Returns:
             List of Memory objects, sorted by score descending (0–1).
         """
-        self._check_open()
+        impl = self._native()
         if not isinstance(query, str):
             raise TypeError(f"query must be str, got {type(query).__name__}")
         if top_k < 1:
             raise ValueError(f"top_k must be >= 1, got {top_k}")
         try:
-            return self._impl.recall(query, top_k, include_hidden)
+            return impl.recall(query, top_k, include_hidden)
         except Exception as e:
             raise MemoireError(f"recall() failed: {e}") from e
 
@@ -255,7 +266,7 @@ class Memoire:
             mmr_lambda: ``1.0`` is pure relevance (same order as :meth:`recall`), ``0.0``
                 is pure diversity; default 0.5. Must be within [0.0, 1.0].
         """
-        self._check_open()
+        impl = self._native()
         if not isinstance(query, str):
             raise TypeError(f"query must be str, got {type(query).__name__}")
         if top_k < 1:
@@ -263,7 +274,7 @@ class Memoire:
         if not math.isfinite(mmr_lambda) or not 0.0 <= mmr_lambda <= 1.0:
             raise ValueError(f"mmr_lambda must be within [0.0, 1.0], got {mmr_lambda}")
         try:
-            return self._impl.recall_mmr(query, top_k, mmr_lambda)
+            return impl.recall_mmr(query, top_k, mmr_lambda)
         except Exception as e:
             raise MemoireError(f"recall_mmr() failed: {e}") from e
 
@@ -277,9 +288,9 @@ class Memoire:
         """
         Conditionally reinforce a memory based on actual use.
         """
-        self._check_open()
+        impl = self._native()
         try:
-            return self._impl.reinforce_if_used(memory_id, agent_output, task_succeeded, session_id)
+            return impl.reinforce_if_used(memory_id, agent_output, task_succeeded, session_id)
         except Exception as e:
             raise MemoireError(f"reinforce_if_used() failed: {e}") from e
 
@@ -293,9 +304,9 @@ class Memoire:
         sessions voted in between). ``None`` or a blank ``session_id`` is never
         deduplicated.
         """
-        self._check_open()
+        impl = self._native()
         try:
-            return self._impl.reinforce_declared(memory_id, session_id)
+            return impl.reinforce_declared(memory_id, session_id)
         except Exception as e:
             raise MemoireError(f"reinforce_declared() failed: {e}") from e
 
@@ -306,17 +317,17 @@ class Memoire:
         Clears its failure evidence (otherwise the next failure would re-quarantine
         it). Returns False if ``memory_id`` is not a quarantined memory.
         """
-        self._check_open()
+        impl = self._native()
         try:
-            return self._impl.unquarantine(memory_id)
+            return impl.unquarantine(memory_id)
         except Exception as e:
             raise MemoireError(f"unquarantine() failed: {e}") from e
 
     def promote_shadow(self, memory_id: int) -> bool:
         """Promote a hidden ``shadow`` / ``probationary`` memory to the live set."""
-        self._check_open()
+        impl = self._native()
         try:
-            return self._impl.promote_shadow(memory_id)
+            return impl.promote_shadow(memory_id)
         except Exception as e:
             raise MemoireError(f"promote_shadow() failed: {e}") from e
 
@@ -328,9 +339,9 @@ class Memoire:
         plain-vector-memory baseline for evaluation. Results have
         ``exposure == "plain"``.
         """
-        self._check_open()
+        impl = self._native()
         try:
-            return self._impl.recall_plain(query, top_k)
+            return impl.recall_plain(query, top_k)
         except Exception as e:
             raise MemoireError(f"recall_plain() failed: {e}") from e
 
@@ -355,11 +366,11 @@ class Memoire:
         per failed outcome; never reuse a per-process or per-conversation id, or a
         memory could never accumulate a second failure.
         """
-        self._check_open()
+        impl = self._native()
         if not memory_ids:
             return []
         try:
-            res_str = self._impl.penalize_if_used(memory_ids, failure_severity, event_id)
+            res_str = impl.penalize_if_used(memory_ids, failure_severity, event_id)
             return json.loads(res_str)
         except Exception as e:
             raise MemoireError(f"penalize_if_used() failed: {e}") from e
@@ -372,30 +383,30 @@ class Memoire:
 
         ``include_hidden`` has the same meaning as in :meth:`recall`.
         """
-        self._check_open()
+        impl = self._native()
         if not isinstance(query, str):
             raise TypeError(f"query must be str, got {type(query).__name__}")
         if top_k < 1:
             raise ValueError(f"top_k must be >= 1, got {top_k}")
         try:
-            return self._impl.recall_explained(query, top_k, include_hidden)
+            return impl.recall_explained(query, top_k, include_hidden)
         except Exception as e:
             raise MemoireError(f"recall_explained() failed: {e}") from e
 
     def recompute_prototypes(self) -> None:
         """Recompute semantic scoring prototypes for the current embedder."""
-        self._check_open()
+        impl = self._native()
         try:
-            self._impl.recompute_prototypes()
+            impl.recompute_prototypes()
         except Exception as e:
             raise MemoireError(f"recompute_prototypes() failed: {e}") from e
     def forget(self, memory_id: int) -> bool:
         """
         Delete a memory by its id (from Memory.id).
         """
-        self._check_open()
+        impl = self._native()
         try:
-            return self._impl.forget(memory_id)
+            return impl.forget(memory_id)
         except Exception as e:
             raise MemoireError(f"forget() failed: {e}") from e
 
@@ -403,33 +414,33 @@ class Memoire:
         """
         Resolve contradictions for a specific memory id.
         """
-        self._check_open()
+        impl = self._native()
         try:
-            return self._impl.resolve_contradictions(memory_id)
+            return impl.resolve_contradictions(memory_id)
         except Exception as e:
             raise MemoireError(f"resolve_contradictions() failed: {e}") from e
 
     def count(self) -> int:
         """Total number of stored memory chunks."""
-        self._check_open()
+        impl = self._native()
         try:
-            return self._impl.count()
+            return impl.count()
         except Exception as e:
             raise MemoireError(f"count() failed: {e}") from e
 
     def clear(self) -> None:
         """Erase ALL memories. This cannot be undone."""
-        self._check_open()
+        impl = self._native()
         try:
-            self._impl.clear()
+            impl.clear()
         except Exception as e:
             raise MemoireError(f"clear() failed: {e}") from e
 
     def export_namespace(self) -> dict:
         """Export the current namespace's non-archived memories as a JSON snapshot."""
-        self._check_open()
+        impl = self._native()
         try:
-            res_str = self._impl.export_namespace()
+            res_str = impl.export_namespace()
             return json.loads(res_str)
         except Exception as e:
             raise MemoireError(f"export_namespace() failed: {e}") from e
@@ -443,10 +454,10 @@ class Memoire:
         ``preserve_trust=True`` only to restore a snapshot you exported yourself;
         values are then clamped to sane bounds, which is not verification.
         """
-        self._check_open()
+        impl = self._native()
         try:
             snapshot_str = json.dumps(snapshot)
-            return self._impl.import_namespace(snapshot_str, preserve_trust)
+            return impl.import_namespace(snapshot_str, preserve_trust)
         except Exception as e:
             raise MemoireError(f"import_namespace() failed: {e}") from e
 
@@ -456,19 +467,37 @@ class Memoire:
         - interval_secs: Interval in seconds for time-based maintenance.
         - threshold: Number of insertions that triggers maintenance.
         """
-        self._check_open()
+        impl = self._native()
         try:
-            self._impl.start_background_maintenance(interval_secs, threshold)
+            impl.start_background_maintenance(interval_secs, threshold)
         except Exception as e:
             raise MemoireError(f"start_background_maintenance() failed: {e}") from e
 
     def close(self) -> None:
-        """Release the native instance."""
+        """
+        Release the native instance. Idempotent; later calls raise ``MemoireError``.
+
+        This drops the instance's reference to the native handle and does not wait.
+        The engine, its SQLite connections and its file handles are freed when the
+        last reference goes, which is at once unless a call on another thread is
+        still running; that call finishes first.
+        """
         self._impl = None
 
-    def _check_open(self) -> None:
-        if self._impl is None:
+    def _native(self):
+        """Return the native handle, or raise ``MemoireError`` if closed.
+
+        Methods read ``self._impl`` once, through this, and then use only the returned
+        reference: a ``close()`` on another thread between a check and a second read
+        would otherwise surface as an ``AttributeError`` on ``None``.
+        """
+        impl = getattr(self, "_impl", None)
+        if impl is None:
             raise MemoireError("This Memoire instance has been closed.")
+        return impl
+
+    def _check_open(self) -> None:
+        self._native()
 
     # ─── Convenience helpers ──────────────────────────────────────────────────
 

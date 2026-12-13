@@ -509,9 +509,18 @@ impl PyMemoire {
     }
 }
 
+/// Diagnostic, not a stable API: how many default ONNX sessions this process has loaded
+/// (0 = none). Every `Memoire(...)` uses the process-wide default embedder, so handles
+/// built while this stays at 1 share one session. Lock-free; never loads the model.
+#[pyfunction]
+fn _default_embedder_generation() -> u64 {
+    crate::embedder::default_embedder_generation()
+}
+
 #[pymodule]
 fn memoire_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMemoire>()?;
+    m.add_function(wrap_pyfunction!(_default_embedder_generation, m)?)?;
     m.add_class::<PyMemory>()?;
     m.add_class::<PyRecallAttribution>()?;
     m.add("MemoireError", m.py().get_type_bound::<MemoireError>())?;

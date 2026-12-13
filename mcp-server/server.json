@@ -8,12 +8,12 @@
     "source": "github",
     "subfolder": "mcp-server"
   },
-  "version": "0.1.2",
+  "version": "0.2.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "memoire-mcp",
-      "version": "0.1.2",
+      "version": "0.2.0",
       "transport": {
         "type": "stdio"
       },
@@ -41,7 +41,7 @@
         },
         {
           "name": "MEMOIRE_ENABLE_ADMIN_TOOLS",
-          "description": "Set to 1 to expose memoire_clear and memoire_import. Off by default; leave off unless you need them.",
+          "description": "Set to 1 to expose memoire_clear, memoire_import and memoire_unquarantine. Off by default; leave off unless you need them.",
           "isRequired": false,
           "isSecret": false,
           "format": "string"

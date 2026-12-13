@@ -5,19 +5,79 @@ All notable changes to Memoire will be documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/).
 
-> **Release status:** `0.1.1` (alpha) was published on 2026-11-29 to PyPI (`memoire-engine`,
-> `memoire-mcp`), crates.io (`memoire-engine`), and the Official MCP Registry, with GitHub
-> Release `v0.1.1` (tag `v0.1.1`, commit `473437c`). `0.1.2` is the version in this tree; whether
-> it has been published is recorded in `docs/RELEASE.md` (Published Releases), not here. The
-> `[0.1.2]` section below holds the entries that landed after the `v0.1.1` tag, and `[0.1.1]`
-> holds those that landed after the `v0.1.0` tag (see README Known Limitation 5 for how the
-> published `0.1.0` artifacts differ from each other). The `0.2.0` / `0.3.0` entries and the
-> `0.1.0 — 2024-01-XX` entry at the bottom record pre-publication development milestones that were
-> never published; they are unrelated to the published versions.
+> **Release status:** `0.1.2` (alpha) is the latest published release (2026-12-04; see
+> `docs/RELEASE.md`, Published Releases). `0.2.0` is the version in this tree and is **not
+> published**. The `[0.2.0] — Unreleased` section holds the entries that landed after the `v0.1.2`
+> tag, `[0.1.2]` those after the `v0.1.1` tag, and `[0.1.1]` those after the `v0.1.0` tag (see
+> README Known Limitation 5 for how the published `0.1.0` artifacts differ from each other). The
+> pre-publication milestones at the bottom (including an older one also numbered `0.2.0`, and a
+> `0.3.0`) were never published and are unrelated to the published versions.
 
 ---
 
-## [Unreleased]
+## [0.2.0] — Unreleased
+
+### Upgrade notes (behaviour changes)
+- **Default constructors share one embedding model per process**, and keep it loaded until the
+  process exits, even after every handle is closed.
+- **The LangChain and LlamaIndex adapters now keep the database open** between calls. Call
+  `close()` or use a `with` block before deleting or moving the file (on Windows an open handle
+  blocks that).
+- **`memoire-mcp` requires `memoire-engine>=0.2.0,<0.3.0`** (was `>=0.1.2,<0.2.0`).
+- A chunk that another thread or process stored in the meantime is now skipped as a duplicate
+  (no id returned) instead of being inserted twice.
+
+### Added
+- **Shared embedder (Rust):** `Memoire::new_with_shared_embedder`,
+  `new_ns_with_shared_embedder`, `in_memory_with_shared_embedder` and
+  `in_memory_ns_with_shared_embedder` take a caller-owned `Arc<dyn EmbedProvider>`.
+  `embedder::default_embedder`, `default_embedder_with_generation`, `default_embedder_loaded`
+  and `default_embedder_generation` expose the process-wide default.
+- **MCP tool `memoire_unquarantine`** (admin-gated: `MEMOIRE_ENABLE_ADMIN_TOOLS=1`). It restores
+  one quarantined memory and clears its recorded failures; it never creates a database.
+  Restoring the loser of a contradiction makes **both contradictory memories live**. The server
+  now has 17 tools (14 standard, 3 admin-gated).
+- `MemoireRetriever` and `MemoireIndex` gain `close()` and context-manager support.
+
+### Changed
+- **One embedding session per process** (`src/embedder.rs`, `src/lib.rs`): the default session is
+  cached under `(FASTEMBED_CACHE_DIR, HF_HOME)` and reloaded if either changes. Each handle still
+  gets its own copy of the scoring prototypes. A failed or panicking load does not poison later
+  attempts.
+- **Adapters** open one handle on first use and reuse it from any number of threads; a changed
+  `db_path` or `namespace` swaps the handle without closing it under a running call.
+- MCP tool descriptions that said MCP could not undo a quarantine now name
+  `memoire_unquarantine` and the flag it needs.
+
+### Fixed
+- **Stale warm caches across processes** (`src/store.rs`): a long-lived file-backed handle now
+  sees writes committed by other processes and connections, detected with
+  `PRAGMA data_version` on a dedicated monitor connection.
+- **Duplicate inserts under concurrency:** the fingerprint check is repeated inside the insert's
+  write transaction.
+- **Connection pool startup:** `min_idle(0)`, so `r2d2` no longer opens connections
+  speculatively in the background while a database is being initialised.
+- **Python `Memoire`:** `close()` racing a call on another thread now raises `MemoireError`
+  instead of `AttributeError`. The class docstring, which said instances were not thread-safe,
+  now describes the actual behaviour (calls on one instance are serialized; the GIL is released).
+
+### Evaluation (no default changed)
+- A second pre-registered held-out run (Step 12, tag `prereg-step12-llm`; `gemini-3.5-flash-lite`,
+  12 unseen families) returned `gate_passed` for a **simulated** feedback-discounting rule,
+  `P_disc_0.8`, against the current rule. Details and limits are in README, "Evidence so far".
+- **This release ships no discounting rule and no flag to enable one.** Retrieval and trust
+  defaults are unchanged (no discounting, `trial_cap=1`, same thresholds, nothing auto-hidden on a
+  model's say-so), and no default accuracy improvement is claimed.
+
+### Tests, CI and release preparation
+- New: `tests/multiprocess.rs` (separate OS processes on one database),
+  `tests/default_embedder_env.rs`, `mcp-server/tests/test_shared_embedder.py`, and adapter
+  threading and lifecycle tests. CI runs the two new Rust targets and compiles the new MCP test.
+- Versions: `Cargo.toml`, both `pyproject.toml` files, `memoire_engine.__version__` and both
+  version fields of `mcp-server/server.json` are `0.2.0`. In `Cargo.lock` and
+  `mcp-server/uv.lock` only this project's own versions changed.
+- Not changed: the C ABI (`include/memoire.h`, `src/ffi.rs`), the SQLite `user_version` (4),
+  third-party dependencies and `eval/`. The Rust API changes are additive.
 
 ## [0.1.2] — 2026-12-04
 
@@ -647,7 +707,7 @@ re-ranking (`Memoire::with_reranker` / `recall_reranked`), and namespace snapsho
 
 ---
 
-## [0.2.0] — 2026-06-05 (internal milestone; never published)
+## Pre-publication milestone "0.2.0" — 2026-06-05 (never published; not the `0.2.0` above)
 
 ### Added
 

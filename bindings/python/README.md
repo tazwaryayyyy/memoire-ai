@@ -3,7 +3,11 @@
 Python bindings for the Memoire semantic memory engine, built as a PyO3
 extension with maturin. Import name: `memoire_engine`.
 
-`memoire-engine` `0.1.2` is on PyPI as prebuilt `cp310-abi3` wheels for Linux `x86_64`
+This README describes `0.2.0`. If PyPI does not list `0.2.0` yet, it is unreleased:
+`pip install memoire-engine` gives you `0.1.2`, and you need a source checkout (below) for what
+is marked `0.2.0` here.
+
+Published wheels are prebuilt `cp310-abi3` for Linux `x86_64`
 (`manylinux_2_28`), macOS `arm64` and Windows `x86_64` (Python 3.10+). There is no sdist. The
 import name is `memoire_engine`; the unrelated PyPI project `memoire` is a different package, so
 do not install it expecting this one.
@@ -34,6 +38,16 @@ with Memoire("agent.db") as m:
 
 The first real `remember()`/`recall()` downloads the embedding model (about
 87 MiB) unless it is already in the Hugging Face cache.
+
+One `Memoire` instance may be shared between threads: calls on it are serialized and release the
+GIL. Since `0.2.0`, instances in one process share a single embedding model.
+
+`m.unquarantine(memory_id)` returns a quarantined memory to service and clears its recorded
+failures. If it lost a contradiction, both memories are then live.
+
+The optional LangChain and LlamaIndex adapters (`memoire_engine.adapters`) keep one database
+handle open per instance since `0.2.0`. Call `close()` or use a `with` block before deleting the
+file (on Windows an open handle blocks that).
 
 `import_namespace(snapshot)` ignores trust metadata in the snapshot by default.
 Pass `preserve_trust=True` only to restore a snapshot you exported yourself.

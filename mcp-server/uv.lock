@@ -393,7 +393,7 @@ wheels = [
 
 [[package]]
 name = "memoire-engine"
-version = "0.1.2"
+version = "0.2.0"
 source = { editable = "../bindings/python" }
 
 [package.metadata]
@@ -407,7 +407,7 @@ provides-extras = ["dev", "langchain", "llama-index"]
 
 [[package]]
 name = "memoire-mcp"
-version = "0.1.2"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },

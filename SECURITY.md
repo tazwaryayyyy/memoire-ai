@@ -1,15 +1,17 @@
 # Security Policy
 
-Memoire is a pre-release (`0.1.2`, alpha), local-first library and tool set. This
+Memoire is a pre-release (alpha), local-first library and tool set. This
 document states what its security boundaries are, and just as importantly what they are
-not. It was written from reading the code at commit `473437c` on `main` (`v0.1.1`).
+not. It was written from reading the code at commit `473437c` on `main` (`v0.1.1`); the notes on
+`memoire_unquarantine` were added from the `0.2.0` source.
 The project has **not** had an external security audit or penetration test; a full
 `cargo audit` was not part of this document's verification.
 
 ## Supported Versions
 
 `0.1.2` (alpha) is the current release on PyPI (`memoire-engine`, `memoire-mcp`), crates.io
-(`memoire-engine`) and the Official MCP Registry; `0.1.0` and `0.1.1` are superseded. Only the latest `0.1.x`
+(`memoire-engine`) and the Official MCP Registry; `0.1.0` and `0.1.1` are superseded. `0.2.0` is
+the version in this tree and is not published. Only the latest published
 release and the current tip of `main` receive fixes. Published versions are immutable and are
 not backported: a fix ships as a new version, and a fix made on `main` is not in a published
 release until such a version is released.
@@ -98,9 +100,12 @@ been evaluated and is unsupported.
   workspace-controlled `.memoire_path` file is not: it is symlink-resolved and must name a
   file **inside the workspace root**, and is size-limited, so a cloned repository cannot
   point the agent's memory at an arbitrary path.
-- **Admin tools**: `memoire_clear` and `memoire_import` are only exposed when
-  `MEMOIRE_ENABLE_ADMIN_TOOLS` is truthy. `memoire_import` always resets trust
-  (`preserve_trust=False`) and accepts at most 1000 rows.
+- **Admin tools**: `memoire_clear`, `memoire_import` and `memoire_unquarantine` (new in `0.2.0`)
+  are only exposed when `MEMOIRE_ENABLE_ADMIN_TOOLS` is truthy. `memoire_import` always resets
+  trust (`preserve_trust=False`) and accepts at most 1000 rows.
+- **Undoing a quarantine** puts the memory back into the agent's context and clears its failure
+  history, so restore only content you have reviewed. Restoring the loser of a contradiction makes
+  both contradictory memories live. The one flag enables all three admin tools: unset it after use.
 - **Shadow memories** are hidden from `memoire_recall` / `memoire_recall_explained`
   unless `include_shadow=true`.
 - **Logs**: structured JSON lines are appended to `~/.memoire/logs/mcp-server.jsonl`,
@@ -150,8 +155,9 @@ in-range trust. Use opt-in only for snapshots you exported yourself.
   download path. The model cache directory is `$HF_HOME`, else `$FASTEMBED_CACHE_DIR`,
   else `./.fastembed_cache` in the current working directory. Anything that can write
   that directory can substitute model files.
-- Builds download a prebuilt ONNX Runtime (`ort` with `download-binaries`). Third-party
-  license and notice obligations for redistributed binaries have not yet been reviewed.
+- Builds download a prebuilt ONNX Runtime (`ort` with `download-binaries`).
+  `THIRD_PARTY_NOTICES.md` inventories redistributed third-party components, including ONNX
+  Runtime; it is not a legal review.
 - Python dependencies for source checkouts of the MCP server are pinned in
   `mcp-server/uv.lock` (`uv sync --locked`). The published `memoire-mcp` packages do not
   use that lockfile: `0.1.0` declares `mcp[cli]==1.27.1`, `0.1.1` and `0.1.2` declare
@@ -167,8 +173,8 @@ in-range trust. Use opt-in only for snapshots you exported yourself.
 
 1. Keep `memoire-server` and the dashboard on loopback; set `MEMOIRE_API_TOKEN`.
 2. Keep `MEMOIRE_ALLOWED_PATHS` as narrow as possible; leave
-   `MEMOIRE_ENABLE_ADMIN_TOOLS` unset unless you need `/clear`, `memoire_clear` or
-   `memoire_import`.
+   `MEMOIRE_ENABLE_ADMIN_TOOLS` unset unless you need `/clear`, `memoire_clear`,
+   `memoire_import` or `memoire_unquarantine`.
 3. Treat database files, export JSON, and `~/.memoire/logs/` as sensitive.
 4. Do not import snapshots from untrusted sources with trust preservation.
 5. Review recalled memories before letting an agent act on them, especially in

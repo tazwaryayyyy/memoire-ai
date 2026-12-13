@@ -634,9 +634,10 @@ async def memoire_remember(
     """
     Chunk, embed and store `content` as new memories; returns `chunks_stored` and `memory_ids`.
     A chunk identical to an existing memory is skipped and gets no id. A new chunk that
-    contradicts an existing memory can cause one of the two to be hidden from default recall,
-    and MCP has no tool to undo that. To read memories use memoire_recall; to give feedback
-    on one use memoire_reinforce or memoire_penalize.
+    contradicts an existing memory can cause one of the two to be hidden from default recall;
+    an operator can restore it with memoire_unquarantine (admin tool, needs
+    MEMOIRE_ENABLE_ADMIN_TOOLS=1). To read memories use memoire_recall; to give feedback on
+    one use memoire_reinforce or memoire_penalize.
     """
     if not content or not content.strip():
         return error_response("invalid_argument", "content must not be empty")
@@ -776,8 +777,9 @@ async def memoire_penalize(
     """
     Record one failure for each memory that contributed to a failed task; returns per-memory
     `outcomes` with trust before and after. Enough failures quarantine a memory (hidden from
-    default recall), and MCP has no tool to undo that. Pass `event_id` so a retry is not
-    counted twice; to give one verdict for a set of memories use memoire_batch_feedback.
+    default recall); only an operator can restore it, with memoire_unquarantine (admin tool,
+    needs MEMOIRE_ENABLE_ADMIN_TOOLS=1), which also clears its failures. Pass `event_id` so
+    a retry is not counted twice; to give one verdict for a set use memoire_batch_feedback.
     """
     if not memory_ids:
         return error_response("invalid_argument", "memory_ids must not be empty")
@@ -829,8 +831,9 @@ async def memoire_batch_feedback(
     Apply one verdict to a set of memories used in a task: reinforce each if `task_succeeded`
     is true, otherwise record one failure each (the same as memoire_penalize with severity 1.0).
     Returns `requested` (after dropping repeated ids) and `reinforced` or `penalized`.
-    A failure verdict can quarantine a memory (hidden from default recall), and MCP has no
-    tool to undo that.
+    A failure verdict can quarantine a memory (hidden from default recall); only an operator
+    can restore it, with memoire_unquarantine (admin tool, needs
+    MEMOIRE_ENABLE_ADMIN_TOOLS=1).
     """
     if not memory_ids:
         return error_response("invalid_argument", "memory_ids must not be empty")
@@ -1089,10 +1092,11 @@ async def memoire_resolve_conflicts(
 ) -> dict:
     """
     Run contradiction resolution for one memory; a detected conflict can hide one of the two
-    memories from default recall, and MCP has no tool to undo that. It returns `resolved=true`
-    whenever the call completes, even if the id does not exist or the memory has neutral
-    polarity and nothing was checked. This already runs when a memory is stored, so use it only
-    to re-check an existing memory.
+    memories from default recall (an operator can restore it with memoire_unquarantine, which
+    needs MEMOIRE_ENABLE_ADMIN_TOOLS=1). It returns `resolved=true` whenever the call
+    completes, even if the id does not exist or the memory has neutral polarity and nothing
+    was checked. This already runs when a memory is stored, so use it only to re-check an
+    existing memory.
     """
     if memory_id < 1:
         return error_response("invalid_argument", "memory_id must be positive", memory_id=memory_id)
@@ -1176,6 +1180,57 @@ async def memoire_clear(
         return error_response("clear_failed", str(e))
 
 
+_NOT_RESTORED_HINT = (
+    "Not restored: the id is not a quarantined memory in this namespace (it may be live, "
+    "unknown, archived, hidden for another reason, or in another namespace).")
+_UNQUARANTINE_NO_DB_HINT = (
+    "Not restored: no database exists at the resolved path (check memoire_status); "
+    "none was created.")
+
+
+@admin_tool(annotations=ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
+async def memoire_unquarantine(
+    memory_id: Annotated[int, Field(description=(
+        "Id of the quarantined memory to restore: a positive integer taken from a "
+        "memoire_recall result whose state is quarantined (the operator view lists hidden "
+        "memories). An id from another namespace is reported as not restored."))],
+    ctx: Context,
+    namespace: _NamespaceParam = "default",
+) -> dict:
+    """
+    Operator action: return one quarantined memory to default recall; returns `restored`.
+    It clears the memory's recorded failures, keeps its successes and re-derives its state.
+    Restoring the loser of a contradiction makes both contradictory memories live: review
+    both and memoire_forget the wrong one, or a later conflict check can hide one again.
+    `restored` is false, and nothing changes, if the id is not a quarantined memory in this
+    namespace (live, archived, unknown or another namespace's). If the database file does not
+    exist yet, `exists` is false and none is created. Safe to repeat, but the cleared failure
+    history cannot be recovered. Admin tool: needs MEMOIRE_ENABLE_ADMIN_TOOLS=1.
+    """
+    if memory_id < 1:
+        return error_response("invalid_argument", "memory_id must be positive", memory_id=memory_id)
+
+    try:
+        db_path, exists = await anyio.to_thread.run_sync(_resolve_db, ctx)
+        if not exists:
+            # Opening a handle here would create an empty database at a path that may be
+            # wrong, and load the embedding model, just to report that nothing was restored.
+            return ok_response(
+                memory_id=memory_id, restored=False, exists=False,
+                hint=_UNQUARANTINE_NO_DB_HINT)
+        restored = bool(await run_memoire_async(
+            ctx, lambda memoire: memoire.unquarantine(memory_id),
+            namespace=namespace, db_path=db_path))
+        if restored:
+            return ok_response(memory_id=memory_id, restored=True, exists=True)
+        return ok_response(
+            memory_id=memory_id, restored=False, exists=True, hint=_NOT_RESTORED_HINT)
+    except Exception as e:
+        logger.exception("event=memoire_unquarantine_failed memory_id=%s", memory_id)
+        return error_response("unquarantine_failed", str(e), memory_id=memory_id)
+
+
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=True, openWorldHint=False))
 async def memoire_export(
@@ -1210,9 +1265,9 @@ async def memoire_import(
     Re-store each memory's content from a memoire_export `snapshot` as a new, untrusted
     memory; returns `imported`, the number of entries that stored at least one new chunk
     (content already stored is skipped). Every entry is embedded and checked for
-    contradictions, so a conflict can hide one of the two memories from default recall, and
-    MCP has no tool to undo that. Admin tool: only available when the server runs with
-    MEMOIRE_ENABLE_ADMIN_TOOLS=1.
+    contradictions, so a conflict can hide one of the two memories from default recall
+    (memoire_unquarantine can restore it). Admin tool: only available when the server runs
+    with MEMOIRE_ENABLE_ADMIN_TOOLS=1.
     """
     if not isinstance(snapshot, dict):
         return error_response("invalid_argument", "snapshot must be a dict")

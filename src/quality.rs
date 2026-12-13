@@ -608,6 +608,7 @@ impl Default for ScoringConfig {
 /// Using semantic centroids rather than keyword lists means semantically
 /// equivalent phrases ("safeguard" ÃƒÂ¢Ã¢â‚¬Â°Ã‹â€  "security", "mandate" ÃƒÂ¢Ã¢â‚¬Â°Ã‹â€  "always") score
 /// similarly without maintaining a vocabulary list.
+#[derive(Clone)]
 pub struct ScoringPrototypes {
     /// Centroid for high-consequence memories (security incidents, outages, data loss).
     pub consequence: Vec<f32>,
