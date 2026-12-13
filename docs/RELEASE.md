@@ -1,8 +1,8 @@
 # Release Guide
 
 This guide covers technical GitHub releases, manually gated PyPI Trusted Publishing in CI, and
-the manual publishing steps for crates.io and the Official MCP Registry. `0.1.0` and `0.1.1` are
-already published (see [Published Releases](#published-releases)); registries never accept the
+the manual publishing steps for crates.io and the Official MCP Registry. `0.1.0`, `0.1.1` and
+`0.1.2` are already published (see [Published Releases](#published-releases)); registries never accept the
 same version twice, so any fix needs a new version.
 
 ## Release Contract
@@ -20,6 +20,20 @@ sdist, so every other platform builds it from a source checkout with a Rust tool
 
 The C library (`libmemoire.so` / `libmemoire.dylib` / `memoire.dll`) is still built
 for the C FFI and attached to GitHub Releases separately.
+
+## Next Release: `0.2.0` (In This Tree, Not Published)
+
+The versions in this tree are `0.2.0`. Nothing numbered `0.2.0` is recorded as published; the
+latest release below is `0.1.2`. Before tagging `v0.2.0`:
+
+- Push the Step 12 evidence that README and `CHANGELOG.md` cite: tag `prereg-step12-llm` (commit
+  `cf747df`), the raw results, and the report, including the model, commit and run fingerprint.
+- Run `cargo test --locked` and all three Python suites with the real embedding model, then
+  `memoire-mcp --warmup`, on a machine other than a CI runner.
+- Run the Release workflow by `workflow_dispatch` on the release branch.
+
+After publishing, add the entry under Published Releases and update the "latest release" wording
+in `README.md` and `SECURITY.md`.
 
 ## Published Releases
 
@@ -97,8 +111,7 @@ Never move or delete a published tag, and never reuse a published version number
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --lib
-cargo test --test integration_test
+cargo test --locked
 
 cd mcp-server
 uv sync --locked --extra dev
@@ -159,7 +172,7 @@ Order matters because each later step checks or depends on the earlier one:
    (OIDC + PEP 740 provenance attestations) and waits for
    `https://pypi.org/pypi/memoire-engine/<version>/json` to return HTTP 200; once approved,
    `publish-pypi-mcp` then publishes the `memoire-mcp` wheel and sdist (which depend on the
-   `memoire-engine` range in `mcp-server/pyproject.toml`, currently `>=0.1.2,<0.2.0`, and require
+   `memoire-engine` range in `mcp-server/pyproject.toml`, currently `>=0.2.0,<0.3.0`, and require
    `mcp-name: io.github.tazwaryayyyy/memoire-mcp` in the README).
 2. **crates.io (manual)**: publish `memoire-engine` (`cargo publish --dry-run --locked` first,
    then `cargo publish --locked`).

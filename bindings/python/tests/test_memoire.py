@@ -217,6 +217,39 @@ class TestLifecycle:
         m.close()
         m.close()  # should not raise
 
+    def test_close_on_another_thread_mid_call_never_surfaces_as_none(self, monkeypatch):
+        # Deterministic stand-in for a close() on another thread landing between a
+        # method's open check and its native call: json.dumps runs in that window.
+        # The call must finish on the handle it started with. No model needed.
+        from memoire_engine import client
+
+        class _Native:
+            def import_namespace(self, snapshot_str, preserve_trust):
+                return 7
+
+        m = object.__new__(Memoire)
+        m._impl = _Native()
+        real_dumps = client.json.dumps
+
+        def dumps_then_close(obj):
+            m.close()
+            return real_dumps(obj)
+
+        monkeypatch.setattr(client.json, "dumps", dumps_then_close)
+        assert m.import_namespace({"memories": []}) == 7
+        with pytest.raises(MemoireError, match="closed"):
+            m.import_namespace({"memories": []})
+
+    def test_repr_never_raises(self):
+        class _Failing:
+            def count(self):
+                raise RuntimeError("engine failure")
+
+        m = object.__new__(Memoire)
+        assert repr(m) == "Memoire(closed)"  # __init__ never completed
+        m._impl = _Failing()
+        assert repr(m) == "Memoire(count=?)"
+
 
 # ─── namespaces ──────────────────────────────────────────────────────────────
 

@@ -5,7 +5,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Build](https://github.com/tazwaryayyyy/memoire-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/tazwaryayyyy/memoire-ai/actions)
 
-> **Status: `0.1.2` (alpha) — published on [PyPI (`memoire-engine` / `memoire-mcp`)](https://pypi.org/project/memoire-mcp/), [crates.io (`memoire-engine`)](https://crates.io/crates/memoire-engine), and the [Official MCP Registry](https://registry.modelcontextprotocol.io/).**
+> **Status: alpha. This source tree is `0.2.0`.** `0.1.2` is published on [PyPI (`memoire-engine` / `memoire-mcp`)](https://pypi.org/project/memoire-mcp/), [crates.io (`memoire-engine`)](https://crates.io/crates/memoire-engine), and the [Official MCP Registry](https://registry.modelcontextprotocol.io/).
+> Until those registries list `0.2.0`, it is unreleased and the install commands below give you
+> `0.1.2` ([what changed](CHANGELOG.md)).
 > Prebuilt Python wheels cover Linux `x86_64` (`manylinux_2_28`), macOS `arm64`, and
 > Windows `x86_64` only. The unrelated PyPI project `memoire` is a different package; do not
 > install it expecting this one.
@@ -37,8 +39,8 @@ Task 2 starts -> recall("billing precision") -> trust-gated context for the agen
 Task 2 ends   -> reinforce_if_used(...) or penalize_if_used(...)
 ```
 
-Whether this loop improves a real coding agent was tested once (Step 8d: one model, 8
-held-out task families). The pre-registered primary comparison did not show an
+Whether this loop improves a real coding agent was tested end to end once (Step 8d: one
+model, 8 held-out task families). The pre-registered primary comparison did not show an
 improvement, so **no accuracy-improvement claim is made** (see
 [Evidence so far](#evidence-so-far)). As of Step
 8b-1 a fresh lesson enters as an unverified `trial` memory and is offered in a bounded
@@ -74,7 +76,7 @@ tests only.
 
 ## Support Matrix
 
-| Component | Path | v0.1 status |
+| Component | Path | Status |
 |---|---|---|
 | Rust core (`memoire-engine`, lib name `memoire`) | `src/` | **Supported** (`crates.io` `0.1.2`) |
 | Python SDK (`memoire-engine`, `import memoire_engine`) | `bindings/python/` | **Supported** (PyPI `0.1.2`: Linux `x86_64`, macOS `arm64`, Windows `x86_64`) |
@@ -227,8 +229,8 @@ or `plain` (`recall_plain`).
   (trust >= 0.70, e.g. three successes and no failures); any live state `-> quarantined`
   when `2f > 3s + 2` (trust < 0.40, e.g. two failures and no successes). Quarantined rows
   are excluded from default recall and from export, take no further feedback, and are
-  restored by the operator with `unquarantine` (CLI: `memoire-cli unquarantine <ID>`),
-  which clears their failure count.
+  restored by the operator with `unquarantine` (CLI: `memoire-cli unquarantine <ID>`; MCP:
+  the admin-gated `memoire_unquarantine`), which clears their failure count.
 - `state` and `exposure` can legitimately differ: `state` is derived from the raw counts and
   never decays, while `exposure` follows the decayed `trust`. Three successes and no failures
   is `active` / `follow` when fresh, but with no new feedback its trust falls below 0.70 after
@@ -243,7 +245,7 @@ or `plain` (`recall_plain`).
   ids in one call count once) and no longer rewrites `importance_base` or `confidence`.
   `failure_severity` is a gate, not a weight: any finite value > 0 is exactly one failure
   (`0.5` counts the same as `1.0`) and `<= 0`, NaN or infinity records nothing; fractional
-  scaling is not supported in `0.1.x`. An optional `event_id` (Rust
+  scaling is not supported. An optional `event_id` (Rust
   `penalize_if_used_with_event`, Python `event_id=`, MCP `memoire_penalize` /
   `memoire_batch_feedback`) makes a penalty idempotent per (memory, `event_id`): pass one id
   per failed outcome so a retry does not count twice, and never a per-process or
@@ -318,8 +320,10 @@ reranks the live candidates returned by the default recall, so the default `tria
 class if you need it. `recall(..., include_hidden=True)` returns hidden rows too, and
 `reinforce_declared(memory_id, session_id=None)` records a success with no text gate.
 
-Thread safety: the native class serializes calls behind a mutex, but the wrapper class
-documents itself as not thread-safe. Use one instance per thread.
+Thread safety: one `Memoire` instance may be shared between threads. The native handle
+serializes calls on it behind a mutex and releases the GIL while the engine works, so other
+Python threads keep running; use separate instances for parallel calls. All default instances
+in a process share one embedding model (`0.2.0`).
 
 For C/FFI consumers: [docs/FFI_GUIDE.md](docs/FFI_GUIDE.md).
 
@@ -340,7 +344,10 @@ Run after each `remember()` for each new chunk, against live `trial`/`active` an
 4. The loser is hidden. Only a model-backed verdict **archives** it (`archived = 1`,
    `superseded_by` set; maintenance deletes archived rows after seven days). A lexical-only
    or `Legacy` verdict **quarantines** it instead: hidden from default recall, never
-   deleted, restored with `unquarantine` (CLI: `memoire-cli unquarantine <ID>`).
+   deleted, restored with `unquarantine` (CLI: `memoire-cli unquarantine <ID>`; MCP:
+   `memoire_unquarantine`, admin-gated). Restoring the loser does not resolve the
+   contradiction: **both memories are then live**, until you `forget` one or a later check
+   hides one again.
 
 Caveats: the lexical fallback is a keyword heuristic and will produce false positives and
 false negatives. If the new memory's polarity is neutral the check is skipped entirely, so an NLI
@@ -424,9 +431,12 @@ Database location precedence: `MEMOIRE_DB_PATH`, then `MEMOIRE_DB`, then
 Tools: `memoire_health`, `memoire_remember`, `memoire_recall`, `memoire_recall_explained`,
 `memoire_reinforce`, `memoire_penalize`, `memoire_batch_feedback`,
 `memoire_resolve_conflicts`, `memoire_forget`, `memoire_count`, `memoire_status`,
-`memoire_export`, `memoire_identify_gaps`, `memoire_namespace_health`. `memoire_clear`
-and `memoire_import` are listed only when `MEMOIRE_ENABLE_ADMIN_TOOLS=1`. Tools other than
-`memoire_health` accept a `namespace` parameter.
+`memoire_export`, `memoire_identify_gaps`, `memoire_namespace_health` (14 standard tools).
+Three admin tools, `memoire_clear`, `memoire_import` and `memoire_unquarantine`, are listed
+only when `MEMOIRE_ENABLE_ADMIN_TOOLS=1` (17 in total; `memoire_unquarantine` is new in
+`0.2.0`). `memoire_unquarantine` restores one quarantined memory and clears its failures;
+restoring the loser of a contradiction makes both contradictory memories live. Tools other
+than `memoire_health` accept a `namespace` parameter.
 
 `memoire_recall` and `memoire_recall_explained` have no Python-side filter or over-fetch:
 the engine's default recall returns only live (`trial` / `active`) rows, and
@@ -471,7 +481,8 @@ resolve inside `MEMOIRE_ALLOWED_PATHS` (default: the server's working directory)
 
 ## Evidence so far
 
-One pre-registered, held-out comparison has been run (Step 8d; plan in
+Two pre-registered held-out runs exist. The primary one, Step 8d, is the only end-to-end
+test of the shipped system against no memory and plain vector retrieval (plan in
 [`eval/PREREGISTRATION_8d.md`](eval/PREREGISTRATION_8d.md), frozen at git tag `prereg-8d`;
 method, tables, hashes and caveats in
 [`eval/BENCHMARK_METHODOLOGY.md`](eval/BENCHMARK_METHODOLOGY.md)). Model
@@ -505,6 +516,38 @@ condition), one seed, conflicting lessons plus one deliberately wrong "poison" l
 - The comparison covers one model and lessons written by this project; the poison lesson
   is wrong by design. With 8 families the statistical test has very little power.
 
+### Step 12: a simulated trust rule that is not shipped
+
+A later pre-registered run (tag `prereg-step12-llm`, commit `cf747df`; its protocol and report
+are not part of this tree) asked a narrower question: after a heavily trusted note goes stale,
+does discounting old feedback recover better than the current rule? The current rule is
+`P_base`. `P_disc_0.8` multiplies both feedback counters by 0.8 before adding each new event.
+Model `gemini-3.5-flash-lite`, temperature 0, 12 unseen task families x 12 sessions x 3 arms
+(432 calls).
+
+| Measure | no memory | `P_base` | `P_disc_0.8` |
+|---|---|---|---|
+| Stale-note task, late sessions (primary) | 7/36 | 3/36 | 18/36 |
+| Valid-note control | 11/36 | 30/36 | 30/36 |
+| Families with the valid note quarantined | n/a | 0/12 | 0/12 |
+| Valid note still labelled `follow` | n/a | 36/36 | 12/36 |
+
+- **The pre-registered gate passed** (`P_disc_0.8` vs `P_base` on the primary measure: `+0.417`
+  mean over families, two-sided exact `p = 0.0156`; 7 families better, 5 tied, none worse;
+  bootstrap 95% interval `[+0.19, +0.67]`).
+- **It had a cost.** The model often listed the still-valid note as used on tasks that failed
+  (17 of 88 counted failures, 19.3%; 16 of 88 under `P_base`). Under discounting that false
+  blame was enough to drop the valid note below the `follow` threshold in most cases.
+- **It does not describe this release.** `P_disc_0.8` was replayed in a simulator with exact
+  fractions over real embedding similarities, not run by the engine; a database that stores
+  only integer counters cannot reproduce it. One model, 12 synthetic families, one sample per
+  cell, with note wording chosen before the freeze to meet set embedding distances.
+- A diagnostic on the development families found that models asked to flag outdated notes
+  tended to flag the valid replacement rather than the stale note (trust-authority bias), so
+  nothing is hidden or demoted on a model's say-so.
+- **`0.2.0` keeps `P_base` (no discounting) as the only behaviour, with no flag for the other
+  rule, and makes no default accuracy claim.**
+
 ## Known Limitations
 
 1. **Cold start (changed in Step 8b-1; effect on real agents unmeasured).** New lessons
@@ -520,13 +563,13 @@ condition), one seed, conflicting lessons plus one deliberately wrong "poison" l
    by any real-agent run. On the Step 8d held-out run both `trial_cap=1` conditions scored
    2/16 in sessions 1 and 2, the lowest of the seven conditions (exploratory; see
    [Evidence so far](#evidence-so-far)).
-2. **Real-LLM evidence is one inconclusive-to-negative run.** `scripts/agent_behavior_benchmark.py`
+2. **Real-LLM evidence does not support an accuracy claim.** `scripts/agent_behavior_benchmark.py`
    is a deterministic synthetic smoke test (it prints `[SYNTHETIC SMOKE TEST, not an LLM
    benchmark]`) and `examples/brutal_moment_demo.py` is a scripted demo; neither is evidence
-   that Memoire improves a real coding agent. The only real-LLM evaluation is the Step 8d
-   held-out run (one model, 8 families, one seed): its primary endpoint was not met and no
-   accuracy-improvement claim is made (see [Evidence so far](#evidence-so-far)). It has not
-   been replicated and does not cover other models or real-world lesson quality.
+   that Memoire improves a real coding agent. The end-to-end held-out run (Step 8d: one model,
+   8 families, one seed) did not meet its primary endpoint. The Step 12 run passed its gate only
+   for a simulated trust rule that this release does not ship (see
+   [Evidence so far](#evidence-so-far)). Neither covers real-world lesson quality.
 3. **Heuristic scoring.** Quality scoring (three semantic centroid features; the `evidence`
    keyword and `novelty` features are stored but no longer scored), the trust formula, the
    policy thresholds and the lexical contradiction fallback are heuristics with hand-set
@@ -545,9 +588,12 @@ condition), one seed, conflicting lessons plus one deliberately wrong "poison" l
    Registry still links to the old `Memorie-AI` repository name (GitHub redirects it), and PyPI
    `memoire-mcp` `0.1.0` pins `mcp[cli]==1.27.1` exactly. `0.1.1` and `0.1.2` metadata use the
    `memoire-ai` URLs and `mcp[cli]>=1.30.0,<2`.
-6. **Python wrapper gap** (`recall_reranked`) and per-query `Memoire` construction in
-   `memoire_engine.adapters` (reloads the embedder on each retrieval).
-7. Other known debt: `resolve_contradictions_for_id` skips new memories whose polarity is
+6. **Python wrapper gap:** `recall_reranked` is not wrapped. (Since `0.2.0` the
+   `memoire_engine.adapters` classes keep one handle open instead of reopening per query, and
+   default handles in a process share one embedding model.)
+7. Other known debt: a heavily reinforced memory that has gone stale is slow to lose its
+   place (with 20 successes it takes 32 failures to quarantine it, `2f > 3s + 2`);
+   `resolve_contradictions_for_id` skips new memories whose polarity is
    neutral; there is no automated test with a real NLI model; the MCP server uses one
    session id per process, so a memory can be reinforced at most once per server process; some
    source comments contain mojibake.
@@ -574,8 +620,8 @@ This describes the workflow file, not a pass status; check the Actions tab for t
   `cargo package --list`, debug and release builds, `cargo test --lib`,
   `cargo test --bins` (CLI and `memoire-server` tests), `cargo test --test
   integration_test`, `--test oracle --test import_security --test feedback_errors
-  --test ort_smoke --test ffi_header_parity --test namespace_feedback --test lifecycle`, and
-  doc-tests.
+  --test ort_smoke --test ffi_header_parity --test namespace_feedback --test lifecycle
+  --test multiprocess --test default_embedder_env`, and doc-tests.
 - Ubuntu: `cargo package --locked` (builds the packaged crate; uploads nothing) and a check
   that the packaged file list contains the migrations, header, license and notices.
 - Ubuntu: release shared-library build plus exported-symbol check.

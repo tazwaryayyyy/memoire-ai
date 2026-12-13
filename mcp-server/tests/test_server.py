@@ -710,9 +710,10 @@ def test_admin_tools_are_not_listed_unless_enabled():
     default = _listed_tools(None)
     enabled = _listed_tools("1")
 
-    assert "memoire_clear" not in default and "memoire_import" not in default
-    assert "memoire_clear" in enabled and "memoire_import" in enabled
-    assert set(enabled) - set(default) == {"memoire_clear", "memoire_import"}
+    admin = {"memoire_clear", "memoire_import", "memoire_unquarantine"}
+    assert not admin & set(default)
+    assert admin <= set(enabled)
+    assert set(enabled) - set(default) == admin
     assert "memoire_export" in default and "memoire_forget" in default
 
 
@@ -1238,8 +1239,11 @@ EXPECTED_ANNOTATIONS = {
     "memoire_export": _READ_ONLY,
     "memoire_clear": _hints(destructive=True, idempotent=True),
     "memoire_import": _hints(destructive=True, idempotent=False),
+    # Clears `failure_count` (history that cannot be re-derived) -> destructive. A repeat
+    # changes nothing (the second call reports restored=false) -> idempotent, like forget.
+    "memoire_unquarantine": _hints(destructive=True, idempotent=True),
 }
-ADMIN_ONLY_TOOLS = {"memoire_clear", "memoire_import"}
+ADMIN_ONLY_TOOLS = {"memoire_clear", "memoire_import", "memoire_unquarantine"}
 STANDARD_TOOLS = set(EXPECTED_ANNOTATIONS) - ADMIN_ONLY_TOOLS
 
 _E = inspect.Parameter.empty
@@ -1269,6 +1273,7 @@ EXPECTED_SIGNATURES = {
     "memoire_clear": _NS_SIG,
     "memoire_export": _NS_SIG,
     "memoire_import": [("snapshot", _E), ("ctx", _E), ("namespace", "default")],
+    "memoire_unquarantine": _ID_SIG,
 }
 # Required (no default) parameters as they appear in the published JSON schema; ctx is
 # injected by FastMCP and must never show up there.
@@ -1309,12 +1314,13 @@ def _listed_tool_specs(admin_flag):
 
 
 _MODES = [pytest.param(None, STANDARD_TOOLS, id="default-14"),
-          pytest.param("1", set(EXPECTED_ANNOTATIONS), id="admin-16")]
+          pytest.param("1", set(EXPECTED_ANNOTATIONS), id="admin-17")]
 
 
 def test_expected_tool_counts():
     assert len(STANDARD_TOOLS) == 14
-    assert len(EXPECTED_ANNOTATIONS) == 16
+    assert len(ADMIN_ONLY_TOOLS) == 3
+    assert len(EXPECTED_ANNOTATIONS) == 17
 
 
 @pytest.mark.parametrize("flag,expected_names", _MODES)
@@ -1356,18 +1362,19 @@ def test_read_only_tools_do_not_claim_destructive_or_idempotent_hints():
         assert set(specs[name]["wire_annotations"]) == {"readOnlyHint", "openWorldHint"}
 
 
-def test_only_forget_and_clear_are_idempotent():
+def test_only_forget_clear_and_unquarantine_are_idempotent():
     idempotent = {n for n, h in EXPECTED_ANNOTATIONS.items() if h.get("idempotentHint")}
 
-    assert idempotent == {"memoire_forget", "memoire_clear"}
+    assert idempotent == {"memoire_forget", "memoire_clear", "memoire_unquarantine"}
 
 
-def test_exactly_the_seven_destructive_tools_are_flagged():
+def test_exactly_the_eight_destructive_tools_are_flagged():
     destructive = {n for n, h in EXPECTED_ANNOTATIONS.items() if h.get("destructiveHint")}
 
     assert destructive == {
         "memoire_remember", "memoire_penalize", "memoire_batch_feedback",
-        "memoire_resolve_conflicts", "memoire_forget", "memoire_clear", "memoire_import"}
+        "memoire_resolve_conflicts", "memoire_forget", "memoire_clear", "memoire_import",
+        "memoire_unquarantine"}
 
 
 @pytest.mark.parametrize("flag,expected_names", _MODES)
@@ -1431,14 +1438,37 @@ def test_documented_caveats_stay_in_the_descriptions():
     assert "MEMOIRE_ENABLE_ADMIN_TOOLS=1" in specs["memoire_export"]["description"]
     assert "MEMOIRE_ENABLE_ADMIN_TOOLS=1" in specs["memoire_import"]["description"]
     assert "MEMOIRE_ENABLE_ADMIN_TOOLS=1" in specs["memoire_clear"]["description"]
-    # Both feedback tools can quarantine, and MCP offers no way back.
+    assert "MEMOIRE_ENABLE_ADMIN_TOOLS=1" in specs["memoire_unquarantine"]["description"]
+    # Restoring is not free: the cleared failure history cannot be recovered, and a
+    # not-restored result must be readable as "nothing changed".
+    unquarantine = specs["memoire_unquarantine"]["description"]
+    assert "cannot be recovered" in unquarantine and "nothing changes" in unquarantine
+    # Both feedback tools can quarantine.
     for name in ("memoire_penalize", "memoire_batch_feedback"):
         assert "quarantine" in specs[name]["description"], name
+    # Restoring a contradiction loser does not resolve the contradiction.
+    assert "both contradictory memories live" in " ".join(unquarantine.split())
     # failure_severity is a gate, never a weight.
     gate = specs["memoire_penalize"]["properties"]["failure_severity"]["description"]
     assert "not a weight" in gate and "exactly one failure" in gate
     event_id = specs["memoire_penalize"]["properties"]["event_id"]["description"]
     assert "256" in event_id
+
+
+@pytest.mark.parametrize("flag", [None, "1"])
+def test_tools_that_can_hide_a_memory_name_the_gated_way_back(flag):
+    specs = _listed_tool_specs(flag)
+    names = ["memoire_remember", "memoire_penalize", "memoire_batch_feedback",
+             "memoire_resolve_conflicts"]
+    if flag:
+        names.append("memoire_import")
+
+    for name in names:
+        description = " ".join(specs[name]["description"].split())
+        assert "memoire_unquarantine" in description, name
+        # The way back is opt-in: with the flag off the tool is not even listed.
+        assert "MEMOIRE_ENABLE_ADMIN_TOOLS=1" in description, name
+        assert "no tool" not in description, name
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED_SIGNATURES))
@@ -2023,3 +2053,594 @@ def test_two_spellings_of_one_database_resolve_to_one_path(monkeypatch, workspac
 
     # One path means one cached handle and one lock for the file, not two.
     assert via_link == via_real == os.path.realpath(real)
+
+
+# ─── memoire_unquarantine: admin tool (D4) ──────────────────────────────────
+
+try:
+    import memoire_engine.memoire_engine as _native
+except ImportError:  # no built extension: the source tree alone
+    _native = None
+
+needs_native_probe = pytest.mark.skipif(
+    not hasattr(_native, "_default_embedder_generation"),
+    reason="needs a native memoire_engine build that exports _default_embedder_generation")
+needs_native_unquarantine = pytest.mark.skipif(
+    not hasattr(getattr(_native, "Memoire", None), "unquarantine"),
+    reason="needs a native memoire_engine build with Memoire.unquarantine")
+needs_real_model = pytest.mark.skipif(
+    os.environ.get("MEMOIRE_REAL_MODEL_TESTS") != "1",
+    reason="set MEMOIRE_REAL_MODEL_TESTS=1 to load the real embedding model")
+
+
+@dataclass
+class _Row:
+    id: int
+    namespace: str
+    state: str = "trial"
+    failures: int = 0
+    successes: int = 0
+    archived: bool = False
+    content: str = "row"
+
+
+def _engine_over(rows):
+    """A stand-in engine whose handles all read one shared `rows` list (one database
+    file) and apply the engine's namespace scoping: `unquarantine` only ever acts on a
+    non-archived, quarantined row of the handle's own namespace (Store::unquarantine),
+    and default recall offers only live (`trial` / `active`) rows."""
+    opened = []
+
+    class Engine:
+        def __init__(self, db_path, namespace="default", **options):
+            self.namespace = namespace
+            opened.append((db_path, namespace))
+
+        def unquarantine(self, memory_id):
+            for row in rows:
+                if (row.id == memory_id and row.namespace == self.namespace
+                        and not row.archived and row.state == "quarantined"):
+                    row.failures = 0
+                    row.state = "trial"
+                    return True
+            return False
+
+        def recall(self, query, top_k=5, include_hidden=False):
+            live = ("trial", "active")
+            return [
+                FakeMemory(row.id, row.content, state=row.state,
+                           exposure="trial" if row.state in live else "hidden")
+                for row in rows
+                if row.namespace == self.namespace and (include_hidden or row.state in live)
+            ][:top_k]
+
+    return Engine, opened
+
+
+@pytest.fixture
+def admin_enabled(monkeypatch):
+    # The flag is re-read on every call, so setting it here is enough for direct calls.
+    monkeypatch.setenv("MEMOIRE_ENABLE_ADMIN_TOOLS", "1")
+
+
+def _rows_snapshot(rows):
+    return [dict(vars(row)) for row in rows]
+
+
+def _quarantine_fixture_rows():
+    return [
+        _Row(7, "default", state="quarantined", failures=2, content="quarantined note"),
+        _Row(8, "default", state="trial", content="live note"),
+        _Row(9, "default", state="shadow", content="shadow note"),
+        _Row(10, "default", state="quarantined", failures=2, archived=True,
+             content="archived note"),
+        _Row(11, "other", state="quarantined", failures=2, content="foreign note"),
+    ]
+
+
+# (a) / (b): the flag decides whether the tool exists at all.
+
+_PROBE = r"""
+import asyncio, json, os, sys, types
+sys.path.insert(0, @MCP@)
+sys.path.append(@SRC@)
+import memoire_mcp.server as s
+
+opened, engine_calls = [], []
+
+class Fake:
+    def __init__(self, db_path, namespace='default', **options):
+        self.namespace = namespace
+        opened.append([db_path, namespace])
+    def unquarantine(self, memory_id):
+        engine_calls.append([self.namespace, memory_id])
+        return True
+
+s.Memoire = Fake
+open('memoire.db', 'wb').close()
+
+def via_mcp(arguments):
+    try:
+        blocks = asyncio.run(s.mcp.call_tool('memoire_unquarantine', arguments))
+        return {'served': json.loads(blocks[0].text)}
+    except Exception as exc:
+        return {'raised': type(exc).__name__, 'message': str(exc)}
+
+out = {'listed': sorted(t.name for t in asyncio.run(s.mcp.list_tools()))}
+out['first'] = via_mcp({'memory_id': 7, 'namespace': 'ns'})
+out['direct'] = asyncio.run(s.memoire_unquarantine(7, types.SimpleNamespace(), 'ns'))
+os.environ['MEMOIRE_ENABLE_ADMIN_TOOLS'] = '0'  # re-read on every call
+out['after_disable'] = via_mcp({'memory_id': 7, 'namespace': 'ns'})
+out['opened'] = opened
+out['engine_calls'] = engine_calls
+print(json.dumps(out))
+""".replace("@MCP@", repr(str(MCP_SERVER_DIR))).replace("@SRC@", repr(str(SOURCE_BINDINGS)))
+
+
+def _probe_server_process(workspace: Path, admin_flag):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("MEMOIRE_ENABLE_ADMIN_TOOLS", "MEMOIRE_DB_PATH", "MEMOIRE_DB")}
+    if admin_flag is not None:
+        env["MEMOIRE_ENABLE_ADMIN_TOOLS"] = admin_flag
+    result = subprocess.run([sys.executable, "-c", _PROBE], env=env, cwd=workspace,
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.parametrize("flag", [None, "", "0", "false", "enabled?"])
+def test_unquarantine_is_not_listed_and_not_callable_without_the_flag(workspace_tmp, flag):
+    out = _probe_server_process(workspace_tmp, flag)
+
+    assert "memoire_unquarantine" not in out["listed"]
+    assert len(out["listed"]) == 14
+    # Not registered: a client request for it fails as an unknown tool ...
+    assert out["first"]["raised"] == "ToolError", out["first"]
+    assert "Unknown tool" in out["first"]["message"]
+    # ... and the module-level function that stays importable only refuses.
+    assert out["direct"]["ok"] is False
+    assert out["direct"]["error"]["code"] == "admin_tools_disabled"
+    assert out["opened"] == [] and out["engine_calls"] == []
+
+
+@pytest.mark.parametrize("flag", ["1", "true", " YES ", "on"])
+def test_unquarantine_is_listed_and_served_with_the_flag_and_is_guarded_per_call(
+        workspace_tmp, flag):
+    out = _probe_server_process(workspace_tmp, flag)
+    db = os.path.realpath(workspace_tmp / "memoire.db")
+
+    assert "memoire_unquarantine" in out["listed"]
+    assert len(out["listed"]) == 17
+    served = {"ok": True, "error": None, "memory_id": 7, "restored": True, "exists": True}
+    assert out["first"] == {"served": served}
+    assert out["direct"] == served
+    # Defence in depth: clearing the flag after start-up refuses the next call and the
+    # refused call never reaches the engine.
+    assert out["after_disable"]["served"]["error"]["code"] == "admin_tools_disabled"
+    assert out["engine_calls"] == [["ns", 7], ["ns", 7]]
+    assert out["opened"] == [[db, "ns"]]
+
+
+def test_unquarantine_is_refused_by_default_when_called_directly():
+    response = tools.memoire_unquarantine(7, SimpleNamespace())
+
+    assert response["ok"] is False
+    assert response["error"]["code"] == "admin_tools_disabled"
+    assert FakeMemoire.instances == []
+
+
+def test_unquarantine_published_schema_has_no_caller_controlled_path():
+    specs = _listed_tool_specs("1")
+    spec = specs["memoire_unquarantine"]
+
+    # The database is never a parameter: it comes from MEMOIRE_DB_PATH / .memoire_path /
+    # the workspace root, which is what keeps a caller inside the confined location.
+    assert list(spec["properties"]) == ["memory_id", "namespace"]
+    assert spec["properties"]["memory_id"]["type"] == "integer"
+    assert spec["required"] == ["memory_id"]
+    assert spec["properties"]["namespace"]["default"] == "default"
+    assert spec["wire_annotations"] == {
+        "readOnlyHint": False, "destructiveHint": True,
+        "idempotentHint": True, "openWorldHint": False}
+    assert "Admin tool" in spec["description"]
+
+
+def test_unquarantine_keeps_async_execution_and_signature_through_admin_tool():
+    fn = server.memoire_unquarantine
+
+    assert inspect.iscoroutinefunction(fn)
+    assert fn.__name__ == "memoire_unquarantine"
+    assert hasattr(fn, "__wrapped__")  # functools.wraps: FastMCP sees the real signature
+    assert [(p.name, p.default) for p in inspect.signature(fn).parameters.values()] == [
+        ("memory_id", _E), ("ctx", _E), ("namespace", "default")]
+
+
+# (c): workspace confinement is the existing `.memoire_path` rule, surfaced as a tool error.
+
+@pytest.mark.parametrize("target", ["../outside-secret.db", "state/../../outside-secret.db"])
+def test_unquarantine_rejects_a_memoire_path_that_escapes_the_workspace(
+        admin_enabled, workspace_tmp, target):
+    _write_marker(workspace_tmp, target)
+
+    response = tools.memoire_unquarantine(7, SimpleNamespace())
+
+    assert response["ok"] is False
+    assert response["error"]["code"] == "unquarantine_failed"
+    assert "inside the workspace root" in response["error"]["message"]
+    assert "outside-secret" not in json.dumps(response)
+    assert FakeMemoire.instances == []
+    assert not (workspace_tmp.parent / "outside-secret.db").exists()
+
+
+def test_unquarantine_rejects_an_absolute_memoire_path_outside_the_workspace(
+        admin_enabled, workspace_tmp):
+    outside = workspace_tmp.parent / "outside-secret.db"
+    _write_marker(workspace_tmp, str(outside))
+
+    response = tools.memoire_unquarantine(7, SimpleNamespace())
+
+    assert response["ok"] is False
+    assert response["error"]["code"] == "unquarantine_failed"
+    assert "outside-secret" not in json.dumps(response)
+    assert FakeMemoire.instances == [] and not outside.exists()
+
+
+def test_unquarantine_rejects_a_symlinked_memoire_path_that_escapes_the_workspace(
+        admin_enabled, workspace_tmp):
+    outside_dir = workspace_tmp.parent / f"outside-{workspace_tmp.name}"
+    outside_dir.mkdir()
+    try:
+        try:
+            os.symlink(outside_dir, workspace_tmp / "link", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks not permitted on this platform")
+        _write_marker(workspace_tmp, "link/memoire.db")
+
+        response = tools.memoire_unquarantine(7, SimpleNamespace())
+
+        assert response["ok"] is False
+        assert response["error"]["code"] == "unquarantine_failed"
+        assert FakeMemoire.instances == []
+        assert list(outside_dir.iterdir()) == []
+    finally:
+        shutil.rmtree(outside_dir, ignore_errors=True)
+
+
+# (d): a missing file database is reported, never created, and never loads the model.
+
+def test_unquarantine_on_a_missing_database_opens_nothing_and_creates_nothing(
+        admin_enabled, monkeypatch, workspace_tmp):
+    engine, opened = _engine_over([])
+    monkeypatch.setattr(server, "Memoire", engine)
+
+    response = tools.memoire_unquarantine(7, SimpleNamespace(), namespace="other")
+
+    assert response == {
+        "ok": True, "error": None, "memory_id": 7, "restored": False, "exists": False,
+        "hint": server._UNQUARANTINE_NO_DB_HINT}
+    assert opened == []
+    assert server._memoire_instances == {} and server._memoire_locks == {}
+    assert server.model_loaded_in_process() is False
+    assert list(workspace_tmp.iterdir()) == []  # no memoire.db, nothing else either
+
+
+def test_unquarantine_on_a_missing_database_stays_unopened_after_the_model_is_loaded(
+        admin_enabled, monkeypatch, workspace_tmp):
+    engine, opened = _engine_over([])
+    monkeypatch.setattr(server, "Memoire", engine)
+    present = workspace_tmp / "present"
+    present.mkdir()
+    (present / "memoire.db").write_bytes(b"")
+    monkeypatch.setenv("MEMOIRE_DB_PATH", str(present / "memoire.db"))
+    assert tools.memoire_unquarantine(7, SimpleNamespace())["exists"] is True
+    assert server.model_loaded_in_process() is True
+
+    monkeypatch.setenv("MEMOIRE_DB_PATH", str(workspace_tmp / "absent.db"))
+    response = tools.memoire_unquarantine(7, SimpleNamespace())
+
+    assert (response["restored"], response["exists"]) == (False, False)
+    assert [path for path, _ in opened] == [os.path.realpath(present / "memoire.db")]
+    assert not (workspace_tmp / "absent.db").exists()
+
+
+def test_unquarantine_normalises_the_path_before_the_existence_check(
+        admin_enabled, monkeypatch, workspace_tmp):
+    engine, opened = _engine_over([])
+    monkeypatch.setattr(server, "Memoire", engine)
+    # Padded, relative and not normalised: stripped and realpath'd before the check.
+    monkeypatch.setenv("MEMOIRE_DB_PATH", "  sub/../absent.db  ")
+
+    missing = tools.memoire_unquarantine(7, SimpleNamespace())
+
+    assert (missing["restored"], missing["exists"]) == (False, False)
+    assert opened == []
+    assert not (workspace_tmp / "absent.db").exists()
+    assert not (workspace_tmp / "sub").exists()
+
+    # Once the file exists, the same spelling reaches the engine on the resolved path.
+    (workspace_tmp / "sub").mkdir()
+    (workspace_tmp / "absent.db").write_bytes(b"")
+    present = tools.memoire_unquarantine(7, SimpleNamespace())
+
+    assert present["exists"] is True
+    assert opened == [(os.path.realpath(workspace_tmp / "absent.db"), "default")]
+
+
+def test_unquarantine_treats_an_in_memory_database_as_existing(
+        admin_enabled, monkeypatch):
+    engine, opened = _engine_over([])
+    monkeypatch.setattr(server, "Memoire", engine)
+    monkeypatch.setenv("MEMOIRE_DB_PATH", ":memory:")
+
+    response = tools.memoire_unquarantine(7, SimpleNamespace())
+
+    assert (response["restored"], response["exists"]) == (False, True)
+    assert opened == [(":memory:", "default")]
+
+
+def test_unquarantine_opens_exactly_the_path_it_checked(
+        admin_enabled, monkeypatch, workspace_tmp):
+    engine, opened = _engine_over([])
+    monkeypatch.setattr(server, "Memoire", engine)
+    resolved = []
+    real_get_db_path = server.get_db_path
+
+    def counting_get_db_path(ctx):
+        path = real_get_db_path(ctx)
+        resolved.append(path)
+        return path
+
+    monkeypatch.setattr(server, "get_db_path", counting_get_db_path)
+    _create_db_file()
+
+    tools.memoire_unquarantine(7, SimpleNamespace())
+
+    assert len(resolved) == 1  # resolved once; the checked path is the opened path
+    assert opened == [(resolved[0], "default")]
+
+
+# (e): restoring puts a quarantined memory back into default recall.
+
+def test_unquarantine_restores_a_quarantined_memory_so_recall_returns_it_again(
+        admin_enabled, monkeypatch):
+    rows = _quarantine_fixture_rows()
+    engine, _ = _engine_over(rows)
+    monkeypatch.setattr(server, "Memoire", engine)
+    _create_db_file()
+    ctx = SimpleNamespace()
+
+    before = tools.memoire_recall("q", ctx)
+    hidden_view = tools.memoire_recall("q", ctx, include_shadow=True)
+    assert [m["id"] for m in before["memories"]] == [8]
+    assert {m["id"]: m["state"] for m in hidden_view["memories"]}[7] == "quarantined"
+
+    response = tools.memoire_unquarantine(7, ctx)
+
+    assert response == {"ok": True, "error": None, "memory_id": 7, "restored": True,
+                        "exists": True}
+    after = tools.memoire_recall("q", ctx)
+    assert sorted(m["id"] for m in after["memories"]) == [7, 8]
+    restored = next(m for m in after["memories"] if m["id"] == 7)
+    assert restored["state"] == "trial"
+    assert rows[0].failures == 0 and rows[0].state == "trial"
+
+
+def test_unquarantine_is_safe_to_repeat_and_the_repeat_changes_nothing(
+        admin_enabled, monkeypatch):
+    rows = _quarantine_fixture_rows()
+    engine, _ = _engine_over(rows)
+    monkeypatch.setattr(server, "Memoire", engine)
+    _create_db_file()
+    assert tools.memoire_unquarantine(7, SimpleNamespace())["restored"] is True
+    snapshot = _rows_snapshot(rows)
+
+    again = tools.memoire_unquarantine(7, SimpleNamespace())
+
+    assert again["ok"] is True and again["restored"] is False
+    assert again["hint"] == server._NOT_RESTORED_HINT
+    assert _rows_snapshot(rows) == snapshot
+
+
+# (f): anything that is not a quarantined row of this namespace is a clean "no".
+
+@pytest.mark.parametrize("memory_id,namespace", [
+    pytest.param(8, "default", id="live-memory"),
+    pytest.param(999, "default", id="unknown-id"),
+    pytest.param(9, "default", id="shadow-not-quarantined"),
+    pytest.param(10, "default", id="archived-quarantined"),
+    pytest.param(7, "other", id="wrong-namespace"),
+    pytest.param(11, "default", id="foreign-namespace-row"),
+])
+def test_unquarantine_reports_not_restored_without_mutating_any_row(
+        admin_enabled, monkeypatch, memory_id, namespace):
+    rows = _quarantine_fixture_rows()
+    engine, _ = _engine_over(rows)
+    monkeypatch.setattr(server, "Memoire", engine)
+    _create_db_file()
+    snapshot = _rows_snapshot(rows)
+
+    response = tools.memoire_unquarantine(memory_id, SimpleNamespace(), namespace=namespace)
+
+    assert response == {"ok": True, "error": None, "memory_id": memory_id,
+                        "restored": False, "exists": True, "hint": server._NOT_RESTORED_HINT}
+    assert _rows_snapshot(rows) == snapshot
+
+
+def test_unquarantine_in_the_right_namespace_leaves_the_foreign_row_alone(
+        admin_enabled, monkeypatch):
+    rows = _quarantine_fixture_rows()
+    engine, _ = _engine_over(rows)
+    monkeypatch.setattr(server, "Memoire", engine)
+    _create_db_file()
+    foreign_before = _rows_snapshot([r for r in rows if r.namespace == "other"])
+
+    assert tools.memoire_unquarantine(7, SimpleNamespace(), namespace="default")["restored"]
+
+    assert _rows_snapshot([r for r in rows if r.namespace == "other"]) == foreign_before
+    assert tools.memoire_unquarantine(11, SimpleNamespace(), namespace="other")["restored"]
+
+
+@pytest.mark.parametrize("bad_id", [0, -1, -5])
+def test_unquarantine_rejects_a_non_positive_id_before_opening_anything(
+        admin_enabled, bad_id):
+    _create_db_file()
+
+    response = tools.memoire_unquarantine(bad_id, SimpleNamespace())
+
+    assert response["ok"] is False
+    assert response["error"]["code"] == "invalid_argument"
+    assert response["error"]["details"] == {"memory_id": bad_id}
+    assert FakeMemoire.instances == []
+
+
+def test_unquarantine_reports_an_engine_failure_as_a_structured_error(
+        admin_enabled, monkeypatch):
+    class Failing:
+        def __init__(self, db_path, namespace="default", **options):
+            pass
+
+        def unquarantine(self, memory_id):
+            raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(server, "Memoire", Failing)
+    _create_db_file()
+
+    response = tools.memoire_unquarantine(7, SimpleNamespace())
+
+    assert response["ok"] is False
+    assert response["error"]["code"] == "unquarantine_failed"
+    assert "database is locked" in response["error"]["message"]
+    assert response["error"]["details"] == {"memory_id": 7}
+    assert "Traceback" not in json.dumps(response)
+
+
+def test_unquarantine_runs_the_engine_call_off_the_event_loop_thread(
+        admin_enabled, monkeypatch):
+    threads = []
+
+    class Recording:
+        def __init__(self, db_path, namespace="default", **options):
+            pass
+
+        def unquarantine(self, memory_id):
+            threads.append(threading.current_thread())
+            return False
+
+    monkeypatch.setattr(server, "Memoire", Recording)
+    _create_db_file()
+
+    asyncio.run(server.memoire_unquarantine(7, SimpleNamespace()))
+
+    assert len(threads) == 1 and threads[0] is not threading.main_thread()
+
+
+# Native engine, each in a child process (a fresh process starts with no model loaded).
+
+_NATIVE_CHILD = r"""
+import asyncio, json, os, sys, types
+sys.path.insert(0, @MCP@)
+import memoire_engine.memoire_engine as native
+import memoire_mcp.server as s
+
+db = os.environ['MEMOIRE_DB_PATH']
+
+def call(name, arguments):
+    blocks = asyncio.run(s.mcp.call_tool(name, arguments))
+    return json.loads(blocks[0].text)
+
+def generation():
+    probe = getattr(native, '_default_embedder_generation', None)
+    return probe() if probe else None
+
+out = {}
+out['listed'] = 'memoire_unquarantine' in [t.name for t in asyncio.run(s.mcp.list_tools())]
+out['missing'] = call('memoire_unquarantine', {'memory_id': 1})
+out['file_after_missing'] = os.path.exists(db)
+out['generation_after_missing'] = generation()
+out['loaded_after_missing'] = s.model_loaded_in_process()
+if os.environ.get('CHILD_FULL') == '1':
+    stored = call('memoire_remember', {'content': 'Always pin the dependency version.'})
+    mid = stored['memory_ids'][0]
+    out['stored'] = stored
+    for _ in range(2):  # two failures quarantine a memory that never had a success
+        call('memoire_penalize', {'memory_ids': [mid], 'failure_severity': 1.0})
+    out['recall_quarantined'] = call('memoire_recall', {'query': 'dependency version'})
+    out['hidden_quarantined'] = call(
+        'memoire_recall', {'query': 'dependency version', 'include_shadow': True})
+    out['wrong_namespace'] = call('memoire_unquarantine', {'memory_id': mid, 'namespace': 'other'})
+    out['hidden_after_wrong_ns'] = call(
+        'memoire_recall', {'query': 'dependency version', 'include_shadow': True})
+    out['restore'] = call('memoire_unquarantine', {'memory_id': mid})
+    out['recall_restored'] = call('memoire_recall', {'query': 'dependency version'})
+    out['repeat'] = call('memoire_unquarantine', {'memory_id': mid})
+    out['unknown'] = call('memoire_unquarantine', {'memory_id': 9999})
+    # The failures were cleared: one more failure must not re-quarantine it at once.
+    call('memoire_penalize', {'memory_ids': [mid], 'failure_severity': 1.0})
+    out['recall_after_one_more_failure'] = call('memoire_recall', {'query': 'dependency version'})
+    out['generation_end'] = generation()
+print(json.dumps(out))
+""".replace("@MCP@", repr(str(MCP_SERVER_DIR)))
+
+
+def _run_native_child(workspace: Path, extra_env: dict, full: bool) -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in ("MEMOIRE_DB", "MEMOIRE_TRIAL_CAP")}
+    env.update(extra_env)
+    env.update({"MEMOIRE_ENABLE_ADMIN_TOOLS": "1", "PYTHONIOENCODING": "utf-8",
+                "MEMOIRE_DB_PATH": str(workspace / "real.db"),
+                "CHILD_FULL": "1" if full else "0"})
+    result = subprocess.run([sys.executable, "-c", _NATIVE_CHILD], cwd=workspace, env=env,
+                            capture_output=True, text=True, timeout=900)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+@needs_native_probe
+@needs_native_unquarantine
+def test_native_unquarantine_on_a_missing_database_never_loads_the_model(workspace_tmp):
+    # An empty model cache and a dead endpoint: any attempt to open a handle would fail
+    # loudly. The missing-database path must not even try (offline, no model needed).
+    empty = workspace_tmp / "empty-model-cache"
+    empty.mkdir()
+    out = _run_native_child(
+        workspace_tmp,
+        {"FASTEMBED_CACHE_DIR": str(empty), "HF_HOME": str(empty),
+         "HF_ENDPOINT": "http://127.0.0.1:9"},
+        full=False)
+
+    assert out["listed"] is True
+    assert out["missing"] == {
+        "ok": True, "error": None, "memory_id": 1, "restored": False, "exists": False,
+        "hint": server._UNQUARANTINE_NO_DB_HINT}
+    assert out["file_after_missing"] is False
+    assert out["generation_after_missing"] == 0
+    assert out["loaded_after_missing"] is False
+
+
+@needs_native_probe
+@needs_native_unquarantine
+@needs_real_model
+def test_native_unquarantine_restores_a_quarantined_memory_end_to_end(workspace_tmp):
+    out = _run_native_child(workspace_tmp, {}, full=True)
+    mid = out["stored"]["memory_ids"][0]
+
+    assert out["missing"]["exists"] is False and out["file_after_missing"] is False
+    assert out["generation_after_missing"] == 0
+    # Quarantined by two failures: gone from default recall, visible in the operator view.
+    assert out["recall_quarantined"]["memories"] == []
+    hidden = out["hidden_quarantined"]["memories"]
+    assert [(m["id"], m["state"], m["exposure"]) for m in hidden] == [
+        (mid, "quarantined", "hidden")]
+    # Another namespace cannot restore it, and nothing about it changes.
+    assert out["wrong_namespace"]["restored"] is False
+    assert [m["state"] for m in out["hidden_after_wrong_ns"]["memories"]] == ["quarantined"]
+    # The owner namespace can, and default recall returns it again.
+    assert out["restore"] == {"ok": True, "error": None, "memory_id": mid,
+                              "restored": True, "exists": True}
+    restored = out["recall_restored"]["memories"]
+    assert [(m["id"], m["state"]) for m in restored] == [(mid, "trial")]
+    # Repeat and unknown ids are clean "no"s.
+    assert out["repeat"]["restored"] is False and out["repeat"]["ok"] is True
+    assert out["unknown"]["restored"] is False and out["unknown"]["ok"] is True
+    # Failure evidence was cleared: one more failure does not quarantine it again.
+    assert [m["id"] for m in out["recall_after_one_more_failure"]["memories"]] == [mid]
+    assert out["generation_end"] == 1

@@ -18,7 +18,9 @@ pub mod text;
 #[cfg(not(target_arch = "wasm32"))]
 use chunker::{chunk_text, ChunkerConfig};
 #[cfg(not(target_arch = "wasm32"))]
-use embedder::{EmbedProvider, Embedder, FastEmbedReranker, Reranker};
+use embedder::{
+    default_embedder_with_generation, lock_cache, EmbedProvider, FastEmbedReranker, Reranker,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use error::{MemoireError, Result};
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,6 +36,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use store::{Memory, Store};
+
+/// The embedder and a handle-private prototype copy for one new `Memoire`.
+#[cfg(not(target_arch = "wasm32"))]
+type SharedComponents = (Arc<dyn EmbedProvider>, Arc<Mutex<ScoringPrototypes>>);
+/// Default quality prototypes, tagged with the default embedder generation they were
+/// computed from. Each `Memoire` clones the ~4.5 KB struct into its own `Mutex` so
+/// `recompute_prototypes()` on one handle never mutates another.
+#[cfg(not(target_arch = "wasm32"))]
+static DEFAULT_PROTOTYPES: Mutex<Option<(u64, ScoringPrototypes)>> = Mutex::new(None);
 
 // â”€â”€â”€ WASM re-exports â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // On wasm32, only the pure-Rust quality and NLI functions are available.
@@ -126,9 +137,8 @@ impl Memoire {
     /// Open or create a persistent memory store at `db_path`.
     pub fn new(db_path: &str) -> Result<Self> {
         let _ = env_logger::try_init();
-        let embedder: Box<dyn EmbedProvider> =
-            Box::new(Embedder::new().map_err(MemoireError::Embedding)?);
-        Self::new_with_embedder(db_path, embedder)
+        let (embedder, prototypes) = Self::shared_default_components()?;
+        Self::new_ns_with_components(db_path, "default", embedder, prototypes)
     }
 
     /// Open a persistent store scoped to `namespace`.
@@ -142,9 +152,8 @@ impl Memoire {
     /// ```
     pub fn new_ns(db_path: &str, namespace: &str) -> Result<Self> {
         let _ = env_logger::try_init();
-        let embedder: Box<dyn EmbedProvider> =
-            Box::new(Embedder::new().map_err(MemoireError::Embedding)?);
-        Self::new_ns_with_embedder(db_path, namespace, embedder)
+        let (embedder, prototypes) = Self::shared_default_components()?;
+        Self::new_ns_with_components(db_path, namespace, embedder, prototypes)
     }
 
     /// Open a persistent store with a custom embedding backend.
@@ -161,15 +170,44 @@ impl Memoire {
         namespace: &str,
         embedder: Box<dyn EmbedProvider>,
     ) -> Result<Self> {
-        let prototypes = Self::compute_prototypes(&*embedder);
         let embedder: Arc<dyn EmbedProvider> = Arc::from(embedder);
+        let prototypes = Arc::new(Mutex::new(Self::compute_prototypes(&*embedder)));
+        Self::new_ns_with_components(db_path, namespace, embedder, prototypes)
+    }
+
+    /// Open a persistent store using a caller-owned shared embedding provider.
+    /// Unlike [`Self::new`], custom providers do not enter the global default
+    /// cache; callers control their lifecycle and model/cache configuration.
+    pub fn new_with_shared_embedder(
+        db_path: &str,
+        embedder: Arc<dyn EmbedProvider>,
+    ) -> Result<Self> {
+        Self::new_ns_with_shared_embedder(db_path, "default", embedder)
+    }
+
+    /// Namespace-scoped variant of [`Self::new_with_shared_embedder`].
+    pub fn new_ns_with_shared_embedder(
+        db_path: &str,
+        namespace: &str,
+        embedder: Arc<dyn EmbedProvider>,
+    ) -> Result<Self> {
+        let prototypes = Arc::new(Mutex::new(Self::compute_prototypes(&*embedder)));
+        Self::new_ns_with_components(db_path, namespace, embedder, prototypes)
+    }
+
+    fn new_ns_with_components(
+        db_path: &str,
+        namespace: &str,
+        embedder: Arc<dyn EmbedProvider>,
+        prototypes: Arc<Mutex<ScoringPrototypes>>,
+    ) -> Result<Self> {
         Ok(Self {
             store: Store::open_ns_with_config(db_path, namespace, ScoringConfig::default())?,
             embedder,
             reranker: None,
             chunker_config: ChunkerConfig::default(),
             scoring_weights: ScoringWeights::default(),
-            prototypes: Arc::new(Mutex::new(prototypes)),
+            prototypes,
             oracle: None,
             maintenance_handles: Vec::new(),
             maintenance_runtime: None,
@@ -181,17 +219,15 @@ impl Memoire {
     /// In-memory store â€” not persisted. Useful for tests.
     pub fn in_memory() -> Result<Self> {
         let _ = env_logger::try_init();
-        let embedder: Box<dyn EmbedProvider> =
-            Box::new(Embedder::new().map_err(MemoireError::Embedding)?);
-        Self::in_memory_with_embedder(embedder)
+        let (embedder, prototypes) = Self::shared_default_components()?;
+        Self::in_memory_ns_with_components("default", embedder, prototypes)
     }
 
     /// In-memory store scoped to `namespace`.
     pub fn in_memory_ns(namespace: &str) -> Result<Self> {
         let _ = env_logger::try_init();
-        let embedder: Box<dyn EmbedProvider> =
-            Box::new(Embedder::new().map_err(MemoireError::Embedding)?);
-        Self::in_memory_ns_with_embedder(namespace, embedder)
+        let (embedder, prototypes) = Self::shared_default_components()?;
+        Self::in_memory_ns_with_components(namespace, embedder, prototypes)
     }
 
     /// In-memory store with a custom embedding backend.
@@ -205,16 +241,38 @@ impl Memoire {
         namespace: &str,
         embedder: Box<dyn EmbedProvider>,
     ) -> Result<Self> {
-        let _ = env_logger::try_init();
-        let prototypes = Self::compute_prototypes(&*embedder);
         let embedder: Arc<dyn EmbedProvider> = Arc::from(embedder);
+        let prototypes = Arc::new(Mutex::new(Self::compute_prototypes(&*embedder)));
+        Self::in_memory_ns_with_components(namespace, embedder, prototypes)
+    }
+
+    /// In-memory variant of [`Self::new_with_shared_embedder`].
+    pub fn in_memory_with_shared_embedder(embedder: Arc<dyn EmbedProvider>) -> Result<Self> {
+        Self::in_memory_ns_with_shared_embedder("default", embedder)
+    }
+
+    /// Namespace-scoped in-memory variant of [`Self::new_with_shared_embedder`].
+    pub fn in_memory_ns_with_shared_embedder(
+        namespace: &str,
+        embedder: Arc<dyn EmbedProvider>,
+    ) -> Result<Self> {
+        let prototypes = Arc::new(Mutex::new(Self::compute_prototypes(&*embedder)));
+        Self::in_memory_ns_with_components(namespace, embedder, prototypes)
+    }
+
+    fn in_memory_ns_with_components(
+        namespace: &str,
+        embedder: Arc<dyn EmbedProvider>,
+        prototypes: Arc<Mutex<ScoringPrototypes>>,
+    ) -> Result<Self> {
+        let _ = env_logger::try_init();
         Ok(Self {
             store: Store::in_memory_ns_with_config(namespace, ScoringConfig::default())?,
             embedder,
             reranker: None,
             chunker_config: ChunkerConfig::default(),
             scoring_weights: ScoringWeights::default(),
-            prototypes: Arc::new(Mutex::new(prototypes)),
+            prototypes,
             oracle: None,
             maintenance_handles: Vec::new(),
             maintenance_runtime: None,
@@ -446,7 +504,15 @@ impl Memoire {
             match decision {
                 IngestDecision::Reject => continue,
                 IngestDecision::Shadow | IngestDecision::Active | IngestDecision::Probationary => {
-                    let id = self.store.insert_with_quality(chunk, embedding, &meta)?;
+                    // The fingerprint pre-check above is check-then-act; this insert
+                    // re-checks atomically, so a concurrent thread or process that
+                    // stored the same chunk meanwhile makes this a skipped duplicate.
+                    let Some(id) = self
+                        .store
+                        .insert_with_quality_if_new(chunk, embedding, &meta)?
+                    else {
+                        continue;
+                    };
                     self.store.resolve_contradictions_for_id(id)?;
                     ids.push(id);
                     self.insert_count.fetch_add(1, Ordering::Relaxed);
@@ -856,6 +922,21 @@ impl Memoire {
     }
     // â”€â”€â”€ Private helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
+    /// The process-wide default embedder plus a private copy of its scoring prototypes.
+    ///
+    /// The prototypes are computed once per default-embedder generation and cloned into
+    /// a new `Mutex` for every handle, so handles share the ONNX session but never their
+    /// prototypes.
+    fn shared_default_components() -> Result<SharedComponents> {
+        let (embedder, generation) =
+            default_embedder_with_generation().map_err(MemoireError::Embedding)?;
+        let protos =
+            prototypes_for_generation(&mut lock_cache(&DEFAULT_PROTOTYPES), generation, || {
+                Self::compute_prototypes(&*embedder)
+            });
+        Ok((embedder, Arc::new(Mutex::new(protos))))
+    }
+
     /// Recompute the semantic scoring prototypes from the current embedder.
     ///
     /// Should be called periodically (e.g., every 100 reinforcement events) so
@@ -939,6 +1020,35 @@ impl Memoire {
     }
 }
 
+/// Prototypes for the default embedder's `generation`, from `slot` when it holds that
+/// generation, else from `compute`.
+///
+/// Only semantic prototypes are cached. A neutral fallback (the embedder failed) goes to
+/// this caller alone, so one transient failure cannot pin every later handle in the
+/// process to neutral scoring. An entry is never replaced by an older generation, which
+/// a caller that read its generation just before a reload could otherwise do.
+#[cfg(not(target_arch = "wasm32"))]
+fn prototypes_for_generation(
+    slot: &mut Option<(u64, ScoringPrototypes)>,
+    generation: u64,
+    compute: impl FnOnce() -> ScoringPrototypes,
+) -> ScoringPrototypes {
+    if let Some((cached_gen, protos)) = slot.as_ref() {
+        if *cached_gen == generation {
+            return protos.clone();
+        }
+    }
+    let protos = compute();
+    let newer = match slot.as_ref() {
+        Some((cached_gen, _)) => generation > *cached_gen,
+        None => true,
+    };
+    if protos.is_semantic && newer {
+        *slot = Some((generation, protos.clone()));
+    }
+    protos
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod lifecycle_tests {
     use super::*;
@@ -1002,5 +1112,173 @@ mod lifecycle_tests {
         drop(m);
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(aborts.iter().all(|a| a.is_finished()));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod shared_embedder_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const DIM: usize = 8;
+
+    /// Every vector is `[version; DIM]`, so prototypes reveal which version built them.
+    struct VersionedEmbedder {
+        version: AtomicU32,
+        batches: AtomicUsize,
+    }
+
+    impl VersionedEmbedder {
+        fn shared() -> Arc<Self> {
+            Arc::new(Self {
+                version: AtomicU32::new(1),
+                batches: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl EmbedProvider for VersionedEmbedder {
+        fn embed(&self, texts: Vec<String>) -> anyhow::Result<Vec<Vec<f32>>> {
+            self.batches.fetch_add(1, Ordering::SeqCst);
+            let v = self.version.load(Ordering::SeqCst) as f32;
+            Ok(texts.iter().map(|_| vec![v; DIM]).collect())
+        }
+        fn dim(&self) -> usize {
+            DIM
+        }
+    }
+
+    fn consequence(m: &Memoire) -> Vec<f32> {
+        m.prototypes.lock().unwrap().consequence.clone()
+    }
+
+    #[test]
+    fn shared_embedder_constructors_share_the_provider_but_not_prototypes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("shared.db");
+        let db = db.to_str().unwrap();
+        let provider = VersionedEmbedder::shared();
+        let as_dyn = || -> Arc<dyn EmbedProvider> { provider.clone() };
+
+        let handles = [
+            Memoire::new_with_shared_embedder(db, as_dyn()).unwrap(),
+            Memoire::new_ns_with_shared_embedder(db, "ns_file", as_dyn()).unwrap(),
+            Memoire::in_memory_with_shared_embedder(as_dyn()).unwrap(),
+            Memoire::in_memory_ns_with_shared_embedder("ns_mem", as_dyn()).unwrap(),
+        ];
+        assert_eq!(
+            handles.iter().map(Memoire::namespace).collect::<Vec<_>>(),
+            ["default", "ns_file", "default", "ns_mem"]
+        );
+
+        // The caller's provider itself, not a copy and not the global default session.
+        let shared: Arc<dyn EmbedProvider> = provider.clone();
+        for m in &handles {
+            assert!(Arc::ptr_eq(&m.embedder, &shared));
+        }
+        // provider + `shared` + one per handle: nothing else (no global cache) holds it.
+        assert_eq!(Arc::strong_count(&provider), 2 + handles.len());
+        assert_eq!(provider.batches.load(Ordering::SeqCst), handles.len());
+
+        // Each handle owns its prototype mutex.
+        for (i, a) in handles.iter().enumerate() {
+            for b in &handles[i + 1..] {
+                assert!(!Arc::ptr_eq(&a.prototypes, &b.prototypes));
+            }
+        }
+
+        // Recomputing on one handle changes that handle only.
+        provider.version.store(7, Ordering::SeqCst);
+        handles[1].recompute_prototypes().unwrap();
+        assert_eq!(consequence(&handles[1]), vec![7.0; DIM]);
+        for i in [0, 2, 3] {
+            assert_eq!(consequence(&handles[i]), vec![1.0; DIM], "handle {i}");
+        }
+        assert_eq!(provider.batches.load(Ordering::SeqCst), handles.len() + 1);
+
+        // The shared provider still serves every handle after the recompute.
+        for m in &handles {
+            m.remember("Always validate external inputs").unwrap();
+        }
+
+        drop(handles);
+        drop(shared);
+        assert_eq!(Arc::strong_count(&provider), 1, "callers own the lifecycle");
+    }
+
+    #[test]
+    fn boxed_embedder_constructors_stay_independent() {
+        // `*_with_embedder(Box<..>)` predates the shared variants and must keep giving
+        // each handle its own provider.
+        let a = Memoire::in_memory_with_embedder(Box::new(VersionedEmbedder {
+            version: AtomicU32::new(1),
+            batches: AtomicUsize::new(0),
+        }))
+        .unwrap();
+        let b = Memoire::in_memory_with_embedder(Box::new(VersionedEmbedder {
+            version: AtomicU32::new(2),
+            batches: AtomicUsize::new(0),
+        }))
+        .unwrap();
+        assert!(!Arc::ptr_eq(&a.embedder, &b.embedder));
+        assert_eq!(consequence(&a), vec![1.0; DIM]);
+        assert_eq!(consequence(&b), vec![2.0; DIM]);
+    }
+
+    fn semantic(v: f32) -> ScoringPrototypes {
+        ScoringPrototypes {
+            consequence: vec![v; DIM],
+            actionability: vec![v; DIM],
+            reusability: vec![v; DIM],
+            is_semantic: true,
+        }
+    }
+
+    #[test]
+    fn default_prototypes_are_reused_within_a_generation() {
+        let mut slot = None;
+        let first = prototypes_for_generation(&mut slot, 1, || semantic(1.0));
+        let again = prototypes_for_generation(&mut slot, 1, || panic!("must reuse the cache"));
+        assert_eq!(first.consequence, again.consequence);
+        assert_eq!(slot.as_ref().unwrap().0, 1);
+    }
+
+    #[test]
+    fn a_new_embedder_generation_invalidates_the_default_prototypes() {
+        let mut slot = None;
+        prototypes_for_generation(&mut slot, 1, || semantic(1.0));
+        let fresh = prototypes_for_generation(&mut slot, 2, || semantic(2.0));
+        assert_eq!(fresh.consequence, vec![2.0; DIM]);
+        assert_eq!(
+            slot.as_ref().map(|(g, p)| (*g, p.consequence[0])),
+            Some((2, 2.0))
+        );
+    }
+
+    #[test]
+    fn an_older_generation_never_replaces_a_newer_cached_entry() {
+        let mut slot = None;
+        prototypes_for_generation(&mut slot, 2, || semantic(2.0));
+        // A caller that read generation 1 just before a reload still gets prototypes
+        // that match its own (generation 1) embedder...
+        let stale = prototypes_for_generation(&mut slot, 1, || semantic(1.0));
+        assert_eq!(stale.consequence, vec![1.0; DIM]);
+        // ...but the cache keeps the newer entry.
+        assert_eq!(slot.as_ref().unwrap().0, 2);
+    }
+
+    #[test]
+    fn a_neutral_fallback_is_returned_but_never_cached() {
+        let mut slot = None;
+        let neutral = prototypes_for_generation(&mut slot, 1, || ScoringPrototypes::neutral(DIM));
+        assert!(!neutral.is_semantic);
+        assert!(
+            slot.is_none(),
+            "a failed prototype embedding must not stick"
+        );
+
+        let recovered = prototypes_for_generation(&mut slot, 1, || semantic(1.0));
+        assert!(recovered.is_semantic);
+        assert!(slot.as_ref().unwrap().1.is_semantic);
     }
 }

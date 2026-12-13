@@ -11,7 +11,10 @@ MCP stdio server for Memoire. Python package: `memoire_mcp`. Console script:
 uvx memoire-mcp          # or: pip install memoire-mcp
 ```
 
-`memoire-mcp` `0.1.2` is on PyPI. It depends on `memoire-engine` `>=0.1.2,<0.2.0` (import name `memoire_engine`),
+This README describes `0.2.0`. If PyPI does not list `0.2.0` yet, it is unreleased: the commands
+above install `0.1.2`, which has no `memoire_unquarantine` tool, and you need a source checkout
+(below) for `0.2.0`. `memoire-mcp` `0.2.0` depends on `memoire-engine` `>=0.2.0,<0.3.0`
+(`0.1.2`: `>=0.1.2,<0.2.0`; import name `memoire_engine`),
 which has prebuilt wheels only for Linux `x86_64` (`manylinux_2_28`), macOS `arm64` and Windows
 `x86_64` and no sdist, so installing `memoire-mcp` fails on other platforms unless you build from
 source (below). The unrelated PyPI project `memoire` must never be installed in its place.
@@ -116,7 +119,7 @@ Put this in `~/.cursor/mcp.json` (all projects) or `<project>/.cursor/mcp.json`:
 
 The old `python /path/to/mcp-server/server.py` invocation no longer exists. `uvx memoire-mcp`
 also works: the maintainer ran `uvx memoire-mcp==0.1.0` end to end by hand (remember, recall and
-feedback across sessions). That run was on `0.1.0` and has not been repeated for `0.1.1` or `0.1.2`; it is
+feedback across sessions). That run was on `0.1.0` and has not been repeated for `0.1.1`, `0.1.2` or `0.2.0`; it is
 not part of CI, and the client configuration blocks above have not been tested with `uvx`.
 
 ### `MEMOIRE_TRIAL_CAP`
@@ -125,8 +128,8 @@ Optional (non-negative integer; an invalid value stops the server with exit code
 returns at most this many *unverified* memories (ones with no recorded feedback); the default is
 `1`. With a fresh database every memory is unverified, so by default a recall returns one
 result. Raising it makes recalls return more results before any feedback exists. It changes how
-many results are offered, **not** how good they are: the only pre-registered evaluation run so far
-did not show an accuracy benefit for the default or for any other setting (the `trial_cap=3`
+many results are offered, **not** how good they are: the only pre-registered run that compared
+settings (Step 8d) did not show an accuracy benefit for the default or any other one (the `trial_cap=3`
 numbers in it are exploratory and not inferential; see "Evidence so far" in the repository
 README). Choose a value for how many results you want to see, not for an expected accuracy gain.
 
@@ -204,10 +207,21 @@ does not start the server in the project directory.
 
 ## Admin tools (off by default)
 
-`memoire_clear` and `memoire_import` are **not listed** unless the server is started
-with `MEMOIRE_ENABLE_ADMIN_TOOLS=1` (also `true`, `yes`, `on`). An agent, or text that
-steers it, should not be able to wipe or bulk-load memory by default. The flag is read
-at startup (restart to change it) and re-checked on every call.
+`memoire_clear`, `memoire_import` and `memoire_unquarantine` are **not listed** unless the server
+is started with `MEMOIRE_ENABLE_ADMIN_TOOLS=1` (also `true`, `yes`, `on`). That makes 14 standard
+tools, or 17 with the three admin tools. An agent, or text that steers it, should not be able to
+wipe or bulk-load memory, or undo a quarantine, by default. The flag is read at startup (restart
+to change it) and re-checked on every call. It is one switch: turning it on to restore a memory
+also exposes `memoire_clear` and `memoire_import`, so turn it off again afterwards. To restore a
+memory without the flag, use the Python SDK, which is installed with the server
+(`Memoire(db_path, namespace=ns).unquarantine(memory_id)`).
+
+`memoire_unquarantine` returns one quarantined memory to default recall (find its id with
+`memoire_recall` and `include_shadow=true`). It clears the memory's recorded failures, keeps its
+successes and re-derives its state; the cleared failures cannot be recovered. It never creates a
+database. A contradiction only quarantines the losing memory, so **restoring that loser makes both
+contradictory memories live**. Review the pair and `memoire_forget` the wrong one; a later conflict
+check can otherwise hide one of them again.
 
 `memoire_import` always treats the snapshot as untrusted: only each memory's `content`
 is used, and trust metadata (`trust_ema`, `reinforcement_count`, `importance_base`,
@@ -238,7 +252,7 @@ freshly remembered one. At most 1000 memories per call. `memoire_forget` is not 
   take an optional `event_id` (at most 256 characters): pass one id per failed outcome and a
   retry of that outcome is not counted twice. Without it every call counts, so a single
   session can still quarantine a memory. `failure_severity` is a gate: any value above 0 is
-  one failure (fractional scaling is not supported in `0.1.x`). Repeated ids in one call
+  one failure (fractional scaling is not supported). Repeated ids in one call
   count once.
 - `memoire_identify_gaps` `min_trust` defaults to the engine HINT threshold (0.40).
 - `memoire_export` returns `{"ok": true, "error": null, "snapshot": {...}}`; pass the

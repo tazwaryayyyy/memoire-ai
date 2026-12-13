@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::Serialize;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::error::{MemoireError, Result};
 use crate::quality::{
@@ -61,6 +61,14 @@ pub struct Store {
     /// Shared between clones so a cloned `Store` (e.g. the background
     /// maintenance handle) mutates the same cache/HNSW/fingerprint state.
     inner: Arc<RwLock<StoreInner>>,
+    /// A dedicated connection for file-backed stores. `PRAGMA data_version` is
+    /// connection-local: using one stable monitor avoids the false invalidations
+    /// (and missed changes) that result from sampling arbitrary r2d2 handles.
+    /// File-backed writes also use this connection (see `with_write_connection`), so
+    /// its data-version only changes for writes from another connection/process. The
+    /// one exception, `resolve_contradictions_for_id`, re-baselines through
+    /// `after_unmonitored_write`.
+    coherence: Arc<Mutex<CoherenceState>>,
     pub config: ScoringConfig,
     /// Namespace this store instance is scoped to. All reads/writes are filtered
     /// by this value. Defaults to `"default"`. Set via `Store::open_ns()`.
@@ -76,6 +84,7 @@ impl Clone for Store {
         Self {
             pool: self.pool.clone(),
             inner: Arc::clone(&self.inner),
+            coherence: Arc::clone(&self.coherence),
             config: self.config.clone(),
             namespace: self.namespace.clone(),
             nli_checker: self.nli_checker.clone(),
@@ -130,10 +139,21 @@ struct StoreInner {
     verified: HashSet<i64>,
     /// O(1) fingerprint lookup â€” avoids a SQLite round-trip per insert.
     fingerprints: HashSet<String>,
+    /// `false` after an observed external write. The next duplicate check reloads
+    /// the namespace's fingerprints from SQLite before relying on this set.
+    fingerprints_loaded: bool,
     /// Approximate nearest-neighbour index. Rebuilt lazily when dirty.
     hnsw: Option<instant_distance::HnswMap<EmbeddingPoint, i64>>,
     /// True after any insert or archive â€” triggers a lazy HNSW rebuild.
     hnsw_dirty: bool,
+}
+
+/// State owned by the one stable coherence connection. `monitor` is absent for
+/// `:memory:` stores, whose private SQLite database cannot be shared by OS
+/// processes and therefore needs no cross-process invalidation.
+struct CoherenceState {
+    monitor: Option<Connection>,
+    data_version: i64,
 }
 
 impl StoreInner {
@@ -280,30 +300,17 @@ fn load_fingerprints_from_db(conn: &Connection, namespace: &str) -> Result<HashS
     Ok(fingerprints)
 }
 
-/// Drop `fp` from the in-memory dedup set after the row that owned it was
-/// deleted, unless another live row in this namespace still carries the same
-/// fingerprint. "Live" matches `load_fingerprints_from_db`
-/// (`archived = 0 AND superseded_by IS NULL`). Call *after* the row is gone.
-fn release_fingerprint(
-    inner: &mut StoreInner,
-    conn: &Connection,
-    namespace: &str,
-    fp: &str,
-) -> Result<()> {
-    if fp.is_empty() {
-        return Ok(());
-    }
-    let still_live: bool = conn.query_row(
+/// Whether a live row of `namespace` carries fingerprint `fp`. "Live" matches
+/// `load_fingerprints_from_db` (`archived = 0 AND superseded_by IS NULL`), so after a
+/// delete or archive the in-memory dedup set drops `fp` exactly when this is `false`.
+fn fingerprint_still_live(conn: &Connection, namespace: &str, fp: &str) -> Result<bool> {
+    Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM memories
                        WHERE namespace = ?1 AND fingerprint = ?2
                          AND archived = 0 AND superseded_by IS NULL)",
         params![namespace, fp],
         |r| r.get(0),
-    )?;
-    if !still_live {
-        inner.fingerprints.remove(fp);
-    }
-    Ok(())
+    )?)
 }
 
 /// Rebuild the HNSW index from the current in-memory embedding cache.
@@ -555,6 +562,164 @@ impl Store {
         self.inner.read().map_err(|_| MemoireError::LockPoisoned)
     }
 
+    fn coherence_lock(&self) -> Result<std::sync::MutexGuard<'_, CoherenceState>> {
+        self.coherence
+            .lock()
+            .map_err(|_| MemoireError::LockPoisoned)
+    }
+
+    fn data_version(conn: &Connection) -> Result<i64> {
+        Ok(conn.query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    /// Drop every SQLite-derived in-memory value. The caller must arrange a lazy
+    /// reload before using it again. This intentionally includes fingerprints: a
+    /// stale duplicate set is as unsafe as a stale vector cache.
+    fn invalidate_cached_state(&self) -> Result<()> {
+        let mut inner = self.write_lock()?;
+        inner.embedding_cache.clear();
+        inner.embedding_cache_loaded = false;
+        inner.hidden.clear();
+        inner.verified.clear();
+        inner.fingerprints.clear();
+        inner.fingerprints_loaded = false;
+        inner.hnsw = None;
+        inner.hnsw_dirty = false;
+        Ok(())
+    }
+
+    /// Observe a stable connection's `data_version` before a public operation.
+    /// SQLite advances that value only when *another* connection commits. File
+    /// stores perform their writes through the same stable connection (see
+    /// `with_write_connection`), therefore a changed value is unambiguously an
+    /// external write: another OS process, another Store in this process, or a
+    /// deliberate raw-SQL connection.
+    ///
+    /// The invalidation happens before the coherence lock is released. Lazy loaders
+    /// hold that lock too, so no reload can sit between the new baseline and the
+    /// invalidation, and no concurrent operation can pass this check (baseline already
+    /// moved) and then read the caches that are about to be dropped.
+    fn refresh_external_state(&self) -> Result<()> {
+        let mut guard = self.coherence_lock()?;
+        let coherence = &mut *guard;
+        let Some(monitor) = coherence.monitor.as_ref() else {
+            return Ok(());
+        };
+        let observed = Self::data_version(monitor)?;
+        if observed != coherence.data_version {
+            coherence.data_version = observed;
+            self.invalidate_cached_state()?;
+        }
+        Ok(())
+    }
+
+    /// Execute one write and patch the in-memory caches to match it.
+    ///
+    /// File-backed stores run `operation` on the dedicated monitor connection while
+    /// holding the coherence lock, and run `apply` under that same lock. Cache patches
+    /// are therefore applied in commit order, and they can never interleave with a lazy
+    /// reload (loaders take the coherence lock as well): a reload either ran before the
+    /// commit and is patched, or runs after `apply` and already contains the row. If
+    /// another connection committed before or while `operation` ran (`data_version`
+    /// moved), the caches are dropped instead of patched and reload lazily on next use.
+    /// An error from `operation` drops them too, so a partly applied write can never
+    /// leave the caches describing a state that SQLite does not hold.
+    ///
+    /// `:memory:` stores have no monitor and are never invalidated: their single pooled
+    /// connection serializes writers, and `apply` runs before that connection is
+    /// released, again so patches follow commit order. `operation` must be atomic (one
+    /// statement or one transaction), because such a cache is never rebuilt from SQLite.
+    fn with_write_connection<T>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T>,
+        apply: impl FnOnce(&mut StoreInner, &T),
+    ) -> Result<T> {
+        let mut guard = self.coherence_lock()?;
+        let coherence = &mut *guard;
+        let Some(monitor) = coherence.monitor.as_mut() else {
+            drop(guard);
+            let mut conn = self.pool.get()?;
+            let value = operation(&mut conn)?;
+            apply(&mut *self.write_lock()?, &value);
+            return Ok(value);
+        };
+        let observed = Self::data_version(monitor)?;
+        if observed != coherence.data_version {
+            coherence.data_version = observed;
+            self.invalidate_cached_state()?;
+        }
+        let result = operation(monitor);
+        let after = match Self::data_version(monitor) {
+            Ok(after) => after,
+            Err(e) => {
+                self.invalidate_cached_state()?;
+                return Err(e);
+            }
+        };
+        coherence.data_version = after;
+        match result {
+            Ok(value) if after == observed => {
+                apply(&mut *self.write_lock()?, &value);
+                Ok(value)
+            }
+            Ok(value) => {
+                // An external commit landed while `operation` ran: patching would
+                // mix two snapshots. Drop everything; the next read reloads.
+                self.invalidate_cached_state()?;
+                Ok(value)
+            }
+            Err(e) => {
+                self.invalidate_cached_state()?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Metadata-only write (e.g. `last_used_at`): nothing cached depends on it, so
+    /// self-writes patch nothing. External commits are still detected and invalidate.
+    fn with_metadata_write_connection(
+        &self,
+        operation: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<()> {
+        self.with_write_connection(|conn| operation(conn), |_, _| {})
+    }
+
+    /// Reload the dedup set after an invalidation. The query runs under the coherence
+    /// lock and the inner write lock: a set read *before* a concurrent invalidation (or
+    /// before a committed-but-not-yet-applied insert) can therefore never be published
+    /// afterwards as `fingerprints_loaded = true`, which nothing would ever correct.
+    fn ensure_fingerprints(&self, conn: &Connection) -> Result<()> {
+        {
+            let inner = self.read_lock()?;
+            if inner.fingerprints_loaded {
+                return Ok(());
+            }
+        }
+        let _coherence = self.coherence_lock()?;
+        let mut inner = self.write_lock()?;
+        if !inner.fingerprints_loaded {
+            inner.fingerprints = load_fingerprints_from_db(conn, &self.namespace)?;
+            inner.fingerprints_loaded = true;
+        }
+        Ok(())
+    }
+
+    /// Re-baseline after a pooled write that bypasses `with_write_connection`
+    /// (`resolve_contradictions_for_id`, whose read-heavy NLI scan runs on the pool).
+    /// The new baseline and the invalidation happen under one coherence-lock hold:
+    /// loaders take that lock, so no reload can capture a pre-commit snapshot between
+    /// the two and then be trusted against a baseline that already counts that commit.
+    fn after_unmonitored_write(&self) -> Result<()> {
+        let mut guard = self.coherence_lock()?;
+        let coherence = &mut *guard;
+        let Some(monitor) = coherence.monitor.as_ref() else {
+            return Ok(());
+        };
+        coherence.data_version = Self::data_version(monitor)?;
+        self.invalidate_cached_state()?;
+        Ok(())
+    }
+
     /// Load the in-memory embedding cache (embeddings, hidden and verified sets) if it has
     /// not been loaded yet. Never builds the HNSW index, so callers that only scan the
     /// cache (`max_similarity`, `corroborate_shadow`, `search_plain`) cannot trigger the
@@ -568,9 +733,12 @@ impl Store {
                 return Ok(!inner.embedding_cache.is_empty());
             }
         }
+        // Writers patch the caches under the coherence lock (`with_write_connection`), so
+        // holding it here means a reload can neither miss a committed-but-unpatched row
+        // nor be followed by a patch that pushes a row this reload already read.
+        let _coherence = self.coherence_lock()?;
         let mut inner = self.write_lock()?;
-        let ns = self.namespace.clone();
-        inner.ensure_embedding_cache(conn, &ns)?;
+        inner.ensure_embedding_cache(conn, &self.namespace)?;
         Ok(!inner.embedding_cache.is_empty())
     }
 
@@ -578,32 +746,69 @@ impl Store {
     /// or above `hnsw_threshold` and the index is missing or dirty. Only the HNSW-backed
     /// `search_filtered` needs this.
     fn prepare_hnsw(&self, conn: &Connection) -> Result<bool> {
-        {
+        loop {
+            {
+                let inner = self.read_lock()?;
+                if inner.embedding_cache_loaded {
+                    if inner.embedding_cache.is_empty() {
+                        return Ok(false);
+                    }
+                    let hnsw_ready = inner.embedding_cache.len() < self.config.hnsw_threshold
+                        || (!inner.hnsw_dirty && inner.hnsw.is_some());
+                    if hnsw_ready {
+                        return Ok(true);
+                    }
+                }
+            }
+            if !self.ensure_embedding_cache(conn)? {
+                return Ok(false);
+            }
+            // The rebuild only reads `embedding_cache`, so it needs the inner write lock
+            // but not the coherence lock (writers stay unblocked while it runs).
+            let mut inner = self.write_lock()?;
+            if !inner.embedding_cache_loaded {
+                continue; // invalidated after the load: reload rather than build on nothing
+            }
+            if inner.embedding_cache.is_empty() {
+                return Ok(false);
+            }
+            if inner.embedding_cache.len() >= self.config.hnsw_threshold
+                && (inner.hnsw_dirty || inner.hnsw.is_none())
+            {
+                rebuild_hnsw(&mut inner);
+            }
+            return Ok(true);
+        }
+    }
+
+    /// Run `read` against a loaded embedding cache (`with_hnsw` also prepares the HNSW
+    /// index; only `search_filtered` needs it). Returns `None` when this namespace has
+    /// no cached embeddings. Another thread may invalidate the cache between the load
+    /// and the read lock; the loop then reloads instead of reading an empty, unloaded
+    /// cache, which would silently report "no memories".
+    fn read_loaded_cache<R>(
+        &self,
+        conn: &Connection,
+        with_hnsw: bool,
+        read: impl FnOnce(&StoreInner) -> R,
+    ) -> Result<Option<R>> {
+        loop {
+            let ready = if with_hnsw {
+                self.prepare_hnsw(conn)?
+            } else {
+                self.ensure_embedding_cache(conn)?
+            };
+            if !ready {
+                return Ok(None);
+            }
             let inner = self.read_lock()?;
             if inner.embedding_cache_loaded {
                 if inner.embedding_cache.is_empty() {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                let hnsw_ready = inner.embedding_cache.len() < self.config.hnsw_threshold
-                    || (!inner.hnsw_dirty && inner.hnsw.is_some());
-                if hnsw_ready {
-                    return Ok(true);
-                }
+                return Ok(Some(read(&inner)));
             }
         }
-
-        let mut inner = self.write_lock()?;
-        let ns = self.namespace.clone();
-        inner.ensure_embedding_cache(conn, &ns)?;
-        if inner.embedding_cache.is_empty() {
-            return Ok(false);
-        }
-        if inner.embedding_cache.len() >= self.config.hnsw_threshold
-            && (inner.hnsw_dirty || inner.hnsw.is_none())
-        {
-            rebuild_hnsw(&mut inner);
-        }
-        Ok(true)
     }
 
     fn pooled_file_manager(path: &str) -> SqliteConnectionManager {
@@ -694,11 +899,15 @@ impl Store {
 
     pub fn open_ns_with_config(path: &str, namespace: &str, config: ScoringConfig) -> Result<Self> {
         let manager = Self::pooled_file_manager(path);
-        // min_idle(1): do not open 20 connections concurrently at startup; the first
-        // connection converts a fresh file to WAL on its own, the rest are created lazily.
+        // min_idle(0): connections are opened only when a caller asks for one. With
+        // min_idle(1), r2d2 re-establishes the idle minimum on its own worker thread after
+        // every checkout that empties the pool: a speculative open that races the opener's
+        // schema transaction, other openers' rollback->WAL switch, and test teardown
+        // (logged as `ERROR r2d2 unable to open database file` once a temp dir is gone).
+        // On demand, the requesting caller waits for (and r2d2 retries) the open instead.
         let pool = Pool::builder()
             .max_size(20)
-            .min_idle(Some(1))
+            .min_idle(Some(0))
             .build(manager)?;
         let conn = pool.get()?;
 
@@ -717,7 +926,22 @@ impl Store {
         }
 
         Self::init_schema(&conn)?;
-        let fingerprints = load_fingerprints_from_db(&conn, namespace)?;
+        let monitor = Connection::open(path)?;
+        monitor.execute_batch(
+            "PRAGMA busy_timeout=5000;
+             PRAGMA journal_mode=WAL;
+             PRAGMA foreign_keys=ON;",
+        )?;
+        let before_fingerprints = Self::data_version(&monitor)?;
+        let mut fingerprints = load_fingerprints_from_db(&conn, namespace)?;
+        let mut data_version = Self::data_version(&monitor)?;
+        // Do not publish an eager duplicate cache assembled across an external
+        // commit. Reload once under the newer version; a later commit is caught
+        // by the first public operation.
+        if data_version != before_fingerprints {
+            fingerprints = load_fingerprints_from_db(&conn, namespace)?;
+            data_version = Self::data_version(&monitor)?;
+        }
         log::debug!(
             "SQLite store opened at {path} ns={namespace}; {} fingerprints loaded (embeddings deferred)",
             fingerprints.len()
@@ -730,8 +954,13 @@ impl Store {
                 hidden: HashSet::new(),
                 verified: HashSet::new(),
                 fingerprints,
+                fingerprints_loaded: true,
                 hnsw: None,
                 hnsw_dirty: false,
+            })),
+            coherence: Arc::new(Mutex::new(CoherenceState {
+                monitor: Some(monitor),
+                data_version,
             })),
             config,
             namespace: namespace.to_string(),
@@ -766,8 +995,13 @@ impl Store {
                 hidden: HashSet::new(),
                 verified: HashSet::new(),
                 fingerprints: HashSet::new(),
+                fingerprints_loaded: true,
                 hnsw: None,
                 hnsw_dirty: false,
+            })),
+            coherence: Arc::new(Mutex::new(CoherenceState {
+                monitor: None,
+                data_version: 0,
             })),
             config,
             namespace: namespace.to_string(),
@@ -799,6 +1033,7 @@ impl Store {
         output_embedding: Option<&[f32]>,
         session_id: Option<&str>,
     ) -> Result<bool> {
+        self.refresh_external_state()?;
         if !task_succeeded {
             return Ok(false);
         }
@@ -843,65 +1078,72 @@ impl Store {
     /// repeat from the same session is refused even after other sessions voted.
     fn apply_success(&self, memory_id: i64, session_id: Option<&str>) -> Result<bool> {
         let key = normalize_event_key(session_id);
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = tx
-            .query_row(
-                "SELECT reinforcement_count, failure_count, store_state
+        let outcome = self.with_write_connection(
+            |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let row = tx
+                    .query_row(
+                        "SELECT reinforcement_count, failure_count, store_state
                  FROM memories
                  WHERE id = ?1 AND namespace = ?2 AND archived = 0",
-                params![memory_id, self.namespace],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((successes, failures, state)) = row else {
-            return Ok(false);
-        };
-        if state == "quarantined" {
-            return Ok(false);
-        }
-        if let Some(k) = key.as_deref() {
-            // Nothing has been written yet, so returning drops the transaction cleanly.
-            if !claim_feedback_event(&tx, &self.namespace, memory_id, FEEDBACK_SUCCESS, k)? {
-                return Ok(false);
-            }
-        }
+                        params![memory_id, self.namespace],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let Some((successes, failures, state)) = row else {
+                    return Ok((false, None));
+                };
+                if state == "quarantined" {
+                    return Ok((false, None));
+                }
+                if let Some(k) = key.as_deref() {
+                    // Nothing has been written yet, so returning drops the transaction cleanly.
+                    if !claim_feedback_event(&tx, &self.namespace, memory_id, FEEDBACK_SUCCESS, k)?
+                    {
+                        return Ok((false, None));
+                    }
+                }
 
-        let successes = successes.saturating_add(1);
-        let new_state = next_state(&state, successes, failures);
-        tx.execute(
-            "UPDATE memories
+                let successes = successes.saturating_add(1);
+                let new_state = next_state(&state, successes, failures);
+                tx.execute(
+                    "UPDATE memories
              SET reinforcement_count = ?1,
                  store_state = ?2,
                  trust_samples = trust_samples + 1,
                  trust_last_session_id = ?3,
                  last_accessed_at = ?4
              WHERE id = ?5 AND namespace = ?6",
-            params![
-                successes,
-                new_state,
-                key,
-                now_ts(),
-                memory_id,
-                self.namespace
-            ],
+                    params![
+                        successes,
+                        new_state,
+                        key,
+                        now_ts(),
+                        memory_id,
+                        self.namespace
+                    ],
+                )?;
+                tx.commit()?;
+                Ok((true, Some((state, new_state))))
+            },
+            |inner, outcome| {
+                if let Some((state, new_state)) = &outcome.1 {
+                    if inner.embedding_cache_loaded {
+                        inner.verified.insert(memory_id);
+                        if is_live_state(state) != is_live_state(new_state) {
+                            inner.set_hidden(memory_id, !is_live_state(new_state));
+                        }
+                    }
+                }
+            },
         )?;
-        tx.commit()?;
-
-        let mut inner = self.write_lock()?;
-        if inner.embedding_cache_loaded {
-            inner.verified.insert(memory_id);
-            if is_live_state(&state) != is_live_state(&new_state) {
-                inner.set_hidden(memory_id, !is_live_state(&new_state));
-            }
-        }
-        Ok(true)
+        Ok(outcome.0)
     }
 
     /// Record one attributed failure for each id that exists in this namespace and is
@@ -941,6 +1183,7 @@ impl Store {
         failure_severity: f32,
         event_id: Option<&str>,
     ) -> Result<Vec<PenaltyOutcome>> {
+        self.refresh_external_state()?;
         if memory_ids.is_empty() {
             return Ok(vec![]);
         }
@@ -954,82 +1197,84 @@ impl Store {
             .copied()
             .filter(|id| seen.insert(*id))
             .collect();
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = now_ts();
-        let mut outcomes = Vec::with_capacity(unique_ids.len());
-        let mut visibility_changes: Vec<(i64, bool)> = Vec::new();
-        let mut penalized_ids: Vec<i64> = Vec::new();
-        for id in unique_ids {
-            let row = tx
-                .query_row(
-                    "SELECT reinforcement_count, failure_count, store_state
+        let (outcomes, _, _) = self.with_write_connection(
+            |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let now = now_ts();
+                let mut outcomes = Vec::with_capacity(unique_ids.len());
+                let mut visibility_changes: Vec<(i64, bool)> = Vec::new();
+                let mut penalized_ids: Vec<i64> = Vec::new();
+                for id in unique_ids {
+                    let row = tx
+                        .query_row(
+                            "SELECT reinforcement_count, failure_count, store_state
                      FROM memories
                      WHERE id = ?1 AND namespace = ?2 AND archived = 0",
-                    params![id, self.namespace],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let Some((successes, failures, state)) = row else {
-                continue;
-            };
-            if state == "quarantined" {
-                continue;
-            }
+                            params![id, self.namespace],
+                            |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, String>(2)?,
+                                ))
+                            },
+                        )
+                        .optional()?;
+                    let Some((successes, failures, state)) = row else {
+                        continue;
+                    };
+                    if state == "quarantined" {
+                        continue;
+                    }
 
-            let trust_before = posterior_trust(successes, failures);
-            if !counts_as_failure {
-                outcomes.push(PenaltyOutcome {
-                    id,
-                    trust_before,
-                    trust_after: trust_before,
-                    uncertainty_after: trust_uncertainty(successes, failures),
-                });
-                continue;
-            }
+                    let trust_before = posterior_trust(successes, failures);
+                    if !counts_as_failure {
+                        outcomes.push(PenaltyOutcome {
+                            id,
+                            trust_before,
+                            trust_after: trust_before,
+                            uncertainty_after: trust_uncertainty(successes, failures),
+                        });
+                        continue;
+                    }
 
-            if let Some(k) = key.as_deref() {
-                if !claim_feedback_event(&tx, &self.namespace, id, FEEDBACK_FAILURE, k)? {
-                    continue; // this event already penalized this memory
-                }
-            }
+                    if let Some(k) = key.as_deref() {
+                        if !claim_feedback_event(&tx, &self.namespace, id, FEEDBACK_FAILURE, k)? {
+                            continue; // this event already penalized this memory
+                        }
+                    }
 
-            let failures = failures.saturating_add(1);
-            let new_state = next_state(&state, successes, failures);
-            tx.execute(
-                "UPDATE memories
+                    let failures = failures.saturating_add(1);
+                    let new_state = next_state(&state, successes, failures);
+                    tx.execute(
+                        "UPDATE memories
                  SET failure_count = ?1, store_state = ?2, last_accessed_at = ?3
                  WHERE id = ?4 AND namespace = ?5",
-                params![failures, new_state, now, id, self.namespace],
-            )?;
-            penalized_ids.push(id);
-            if is_live_state(&state) != is_live_state(&new_state) {
-                visibility_changes.push((id, !is_live_state(&new_state)));
-            }
-            outcomes.push(PenaltyOutcome {
-                id,
-                trust_before,
-                trust_after: posterior_trust(successes, failures),
-                uncertainty_after: trust_uncertainty(successes, failures),
-            });
-        }
-        tx.commit()?;
-
-        if !penalized_ids.is_empty() {
-            let mut inner = self.write_lock()?;
-            if inner.embedding_cache_loaded {
-                inner.verified.extend(penalized_ids);
-                for (id, hidden) in visibility_changes {
-                    inner.set_hidden(id, hidden);
+                        params![failures, new_state, now, id, self.namespace],
+                    )?;
+                    penalized_ids.push(id);
+                    if is_live_state(&state) != is_live_state(&new_state) {
+                        visibility_changes.push((id, !is_live_state(&new_state)));
+                    }
+                    outcomes.push(PenaltyOutcome {
+                        id,
+                        trust_before,
+                        trust_after: posterior_trust(successes, failures),
+                        uncertainty_after: trust_uncertainty(successes, failures),
+                    });
                 }
-            }
-        }
+                tx.commit()?;
+                Ok((outcomes, penalized_ids, visibility_changes))
+            },
+            |inner, (_, penalized_ids, visibility_changes)| {
+                if inner.embedding_cache_loaded {
+                    inner.verified.extend(penalized_ids.iter().copied());
+                    for &(id, hidden) in visibility_changes {
+                        inner.set_hidden(id, hidden);
+                    }
+                }
+            },
+        )?;
         Ok(outcomes)
     }
 
@@ -1040,37 +1285,44 @@ impl Store {
     /// state is re-derived from the remaining counts. Returns `Ok(false)` if the id is
     /// not a quarantined memory of this namespace.
     pub fn unquarantine(&self, id: i64) -> Result<bool> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = tx
-            .query_row(
-                "SELECT reinforcement_count FROM memories
+        self.refresh_external_state()?;
+        let outcome = self.with_write_connection(
+            |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let row = tx
+                    .query_row(
+                        "SELECT reinforcement_count FROM memories
                  WHERE id = ?1 AND namespace = ?2 AND archived = 0
                    AND store_state = 'quarantined'",
-                params![id, self.namespace],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?;
-        let Some(successes) = row else {
-            return Ok(false);
-        };
-        let new_state = derive_live_state(successes, 0);
-        tx.execute(
-            "UPDATE memories
+                        params![id, self.namespace],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?;
+                let Some(successes) = row else {
+                    return Ok(None);
+                };
+                let new_state = derive_live_state(successes, 0);
+                tx.execute(
+                    "UPDATE memories
              SET failure_count = 0, store_state = ?1, last_accessed_at = ?2
              WHERE id = ?3 AND namespace = ?4",
-            params![new_state, now_ts(), id, self.namespace],
+                    params![new_state, now_ts(), id, self.namespace],
+                )?;
+                tx.commit()?;
+                Ok(Some((successes, new_state)))
+            },
+            |inner, outcome| {
+                if let Some((successes, _)) = outcome {
+                    if inner.embedding_cache_loaded {
+                        inner.set_hidden(id, false);
+                        if *successes == 0 {
+                            inner.verified.remove(&id);
+                        }
+                    }
+                }
+            },
         )?;
-        tx.commit()?;
-
-        let mut inner = self.write_lock()?;
-        if inner.embedding_cache_loaded {
-            inner.set_hidden(id, false);
-            if successes == 0 {
-                inner.verified.remove(&id);
-            }
-        }
-        Ok(true)
+        Ok(outcome.is_some())
     }
 
     /// Promote a hidden `shadow` / `probationary` memory to the live set (state
@@ -1078,32 +1330,39 @@ impl Store {
     /// operator-driven promotion; ingest does not call it yet. Returns `Ok(false)` if
     /// the id is not such a memory of this namespace.
     pub fn promote_shadow(&self, id: i64) -> Result<bool> {
-        let mut conn = self.pool.get()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = tx
-            .query_row(
-                "SELECT reinforcement_count, failure_count FROM memories
+        self.refresh_external_state()?;
+        let outcome = self.with_write_connection(
+            |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let row = tx
+                    .query_row(
+                        "SELECT reinforcement_count, failure_count FROM memories
                  WHERE id = ?1 AND namespace = ?2 AND archived = 0
                    AND store_state IN ('shadow', 'probationary')",
-                params![id, self.namespace],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .optional()?;
-        let Some((successes, failures)) = row else {
-            return Ok(false);
-        };
-        let new_state = derive_live_state(successes, failures);
-        tx.execute(
-            "UPDATE memories SET store_state = ?1 WHERE id = ?2 AND namespace = ?3",
-            params![new_state, id, self.namespace],
+                        params![id, self.namespace],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                    .optional()?;
+                let Some((successes, failures)) = row else {
+                    return Ok(None);
+                };
+                let new_state = derive_live_state(successes, failures);
+                tx.execute(
+                    "UPDATE memories SET store_state = ?1 WHERE id = ?2 AND namespace = ?3",
+                    params![new_state, id, self.namespace],
+                )?;
+                tx.commit()?;
+                Ok(Some(new_state))
+            },
+            |inner, outcome| {
+                if let Some(new_state) = outcome {
+                    if inner.embedding_cache_loaded {
+                        inner.set_hidden(id, !is_live_state(new_state));
+                    }
+                }
+            },
         )?;
-        tx.commit()?;
-
-        let mut inner = self.write_lock()?;
-        if inner.embedding_cache_loaded {
-            inner.set_hidden(id, !is_live_state(new_state));
-        }
-        Ok(true)
+        Ok(outcome.is_some())
     }
 
     pub fn insert_with_quality(
@@ -1112,6 +1371,34 @@ impl Store {
         embedding: &[f32],
         quality: &QualityMeta,
     ) -> Result<i64> {
+        match self.insert_row(content, embedding, quality, false)? {
+            Some(id) => Ok(id),
+            None => unreachable!("an unconditional insert always yields a row id"),
+        }
+    }
+
+    /// [`Self::insert_with_quality`], but only when no live row of this namespace
+    /// carries `quality.fingerprint` yet; returns `None` for such a duplicate. The check
+    /// runs inside the insert's `BEGIN IMMEDIATE` transaction, so two threads or two OS
+    /// processes remembering the same text cannot both insert it: the cached
+    /// [`Self::fingerprint_exists`] pre-check alone is check-then-act.
+    pub(crate) fn insert_with_quality_if_new(
+        &self,
+        content: &str,
+        embedding: &[f32],
+        quality: &QualityMeta,
+    ) -> Result<Option<i64>> {
+        self.insert_row(content, embedding, quality, true)
+    }
+
+    fn insert_row(
+        &self,
+        content: &str,
+        embedding: &[f32],
+        quality: &QualityMeta,
+        skip_if_duplicate: bool,
+    ) -> Result<Option<i64>> {
+        self.refresh_external_state()?;
         assert!(
             quality.store_state == "active"
                 || quality.store_state == "trial"
@@ -1131,9 +1418,22 @@ impl Store {
         // not evidence, so e.g. a caller-supplied "active" with no reinforcement is `trial`.
         let store_state = next_state(&quality.store_state, quality.reinforcement_count, 0);
         let now_ts_val = now_ts();
-        let conn = self.pool.get()?;
-        conn.execute(
-            "INSERT INTO memories (
+        let fingerprint = quality.fingerprint.as_str();
+        // A row enters the caches exactly when a cold reload would load it
+        // (`archived = 0 AND superseded_by IS NULL`, whatever its state: non-live states
+        // go to `hidden`), so warm and freshly reloaded caches always agree.
+        let cacheable = quality.archived == 0 && quality.superseded_by.is_none();
+        self.with_write_connection(
+            |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if skip_if_duplicate
+                    && !fingerprint.is_empty()
+                    && fingerprint_still_live(&tx, &self.namespace, fingerprint)?
+                {
+                    return Ok(None);
+                }
+                tx.execute(
+                    "INSERT INTO memories (
                 namespace, content, embedding,
                 importance_base, confidence, novelty,
                 actionability, evidence, consequence, reusability,
@@ -1151,52 +1451,61 @@ impl Store {
                 ?17, ?18, ?19, ?20, ?21,
                 ?22, ?23, ?24, ?25, ?26, ?27
             )",
-            params![
-                self.namespace,
-                content,
-                blob,
-                quality.importance_base,
-                confidence,
-                novelty,
-                quality.actionability,
-                quality.evidence,
-                quality.consequence,
-                quality.reusability,
-                quality.source_kind,
-                store_state,
-                quality.reinforcement_count,
-                quality.last_accessed_at,
-                quality.superseded_by,
-                quality.contradiction_group,
-                quality.archived,
-                quality.effective_weight,
-                quality.fingerprint,
-                quality.claim_key,
-                quality.claim_value,
-                None::<f32>,
-                0.0,
-                0,
-                None::<String>,
-                None::<String>,
-                now_ts_val,
-            ],
-        )?;
-        let id = conn.last_insert_rowid();
-        if store_state != "rejected" && quality.archived == 0 {
-            let mut inner = self.write_lock()?;
-            // Only update the in-memory cache if it has already been loaded.
-            // If not yet loaded, the lazy load will pick this row up from SQLite.
-            if inner.embedding_cache_loaded {
-                inner.embedding_cache.push((id, embedding.to_vec()));
-                inner.set_hidden(id, !is_live_state(&store_state));
-                if quality.reinforcement_count > 0 {
-                    inner.verified.insert(id);
+                    params![
+                        self.namespace,
+                        content,
+                        blob,
+                        quality.importance_base,
+                        confidence,
+                        novelty,
+                        quality.actionability,
+                        quality.evidence,
+                        quality.consequence,
+                        quality.reusability,
+                        quality.source_kind,
+                        store_state,
+                        quality.reinforcement_count,
+                        quality.last_accessed_at,
+                        quality.superseded_by,
+                        quality.contradiction_group,
+                        quality.archived,
+                        quality.effective_weight,
+                        quality.fingerprint,
+                        quality.claim_key,
+                        quality.claim_value,
+                        None::<f32>,
+                        0.0,
+                        0,
+                        None::<String>,
+                        None::<String>,
+                        now_ts_val,
+                    ],
+                )?;
+                let id = tx.last_insert_rowid();
+                tx.commit()?;
+                Ok(Some(id))
+            },
+            |inner, id| {
+                if !cacheable {
+                    return;
                 }
-                inner.hnsw_dirty = true;
-            }
-            inner.fingerprints.insert(quality.fingerprint.clone());
-        }
-        Ok(id)
+                if let Some(id) = *id {
+                    // Only patch a loaded cache; an unloaded one picks the row up from
+                    // SQLite on its next (coherence-locked) load.
+                    if inner.embedding_cache_loaded {
+                        inner.embedding_cache.push((id, embedding.to_vec()));
+                        inner.set_hidden(id, !is_live_state(&store_state));
+                        if quality.reinforcement_count > 0 {
+                            inner.verified.insert(id);
+                        }
+                        inner.hnsw_dirty = true;
+                    }
+                }
+                if !fingerprint.is_empty() {
+                    inner.fingerprints.insert(fingerprint.to_string());
+                }
+            },
+        )
     }
 
     /// Install an ONNX NLI model. Previously a silent no-op (the checker was dropped).
@@ -1206,22 +1515,30 @@ impl Store {
     }
 
     pub fn max_similarity(&self, query_vec: &[f32]) -> Result<f32> {
+        self.refresh_external_state()?;
         let conn = self.pool.get()?;
-        if !self.ensure_embedding_cache(&conn)? {
-            return Ok(0.0);
-        }
-        let inner = self.read_lock()?;
-        let max_sim = inner
-            .embedding_cache
-            .iter()
-            .map(|(_, emb)| cosine_similarity(query_vec, emb))
-            .fold(0.0_f32, f32::max);
-        Ok(max_sim)
+        let max_sim = self.read_loaded_cache(&conn, false, |inner| {
+            inner
+                .embedding_cache
+                .iter()
+                .map(|(_, emb)| cosine_similarity(query_vec, emb))
+                .fold(0.0_f32, f32::max)
+        })?;
+        Ok(max_sim.unwrap_or(0.0))
     }
 
     pub fn fingerprint_exists(&self, fp: &str) -> Result<bool> {
-        let inner = self.read_lock()?;
-        Ok(inner.fingerprints.contains(fp))
+        self.refresh_external_state()?;
+        let conn = self.pool.get()?;
+        loop {
+            self.ensure_fingerprints(&conn)?;
+            let inner = self.read_lock()?;
+            // Re-check: an invalidation between the load and this read leaves an empty,
+            // unloaded set that would wrongly answer "not a duplicate".
+            if inner.fingerprints_loaded {
+                return Ok(inner.fingerprints.contains(fp));
+            }
+        }
     }
 
     /// Search live memories by similarity.
@@ -1252,18 +1569,17 @@ impl Store {
         include_hidden: bool,
         min_created_at: Option<i64>,
     ) -> Result<Vec<Memory>> {
+        self.refresh_external_state()?;
         if top_k == 0 {
             return Ok(vec![]);
         }
 
         let conn = self.pool.get()?;
-        if !self.prepare_hnsw(&conn)? {
+        let Some(candidates) = self.read_loaded_cache(&conn, true, |inner| {
+            search_candidates_read(inner, query_vec, top_k, &self.config, include_hidden)
+        })?
+        else {
             return Ok(vec![]);
-        }
-
-        let candidates = {
-            let inner = self.read_lock()?;
-            search_candidates_read(&inner, query_vec, top_k, &self.config, include_hidden)
         };
         let ns = self.namespace.clone();
 
@@ -1401,17 +1717,26 @@ impl Store {
         };
         let result: Vec<Memory> = selected.into_iter().map(|item| item.memory).collect();
 
+        // Return the pooled read handle before the metadata write. In-memory stores
+        // have `max_size(1)` and no monitor connection, so
+        // `with_metadata_write_connection` falls back to `self.pool.get()`; holding
+        // `conn` here would block until r2d2's connection timeout.
+        drop(conn);
+
         // Update last_used_at for all returned memories in a single batch
         if !result.is_empty() {
             let ids: Vec<String> = result.iter().map(|m| m.id.to_string()).collect();
             let placeholders = ids.join(",");
-            conn.execute(
-                &format!(
-                    "UPDATE memories SET last_used_at = ?1
-                     WHERE namespace = ?2 AND id IN ({placeholders})"
-                ),
-                params![now, ns],
-            )?;
+            self.with_metadata_write_connection(|write_conn| {
+                write_conn.execute(
+                    &format!(
+                        "UPDATE memories SET last_used_at = ?1
+                         WHERE namespace = ?2 AND id IN ({placeholders})"
+                    ),
+                    params![now, ns],
+                )?;
+                Ok(())
+            })?;
         }
 
         Ok(result)
@@ -1449,13 +1774,10 @@ impl Store {
         embedding: &[f32],
         exclude: &[i64],
     ) -> Result<Option<i64>> {
+        self.refresh_external_state()?;
         let chosen = {
             let conn = self.pool.get()?;
-            if !self.ensure_embedding_cache(&conn)? {
-                return Ok(None);
-            }
-            let mut near: Vec<(i64, f32, Vec<f32>)> = {
-                let inner = self.read_lock()?;
+            let Some(mut near) = self.read_loaded_cache(&conn, false, |inner| {
                 inner
                     .embedding_cache
                     .iter()
@@ -1468,7 +1790,10 @@ impl Store {
                             None
                         }
                     })
-                    .collect()
+                    .collect::<Vec<(i64, f32, Vec<f32>)>>()
+            })?
+            else {
+                return Ok(None);
             };
             near.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -1552,20 +1877,20 @@ impl Store {
     /// the database untouched. This is the "plain vector memory" baseline for
     /// evaluation; returned rows carry `exposure = "plain"`.
     pub fn search_plain(&self, query_vec: &[f32], top_k: usize) -> Result<Vec<Memory>> {
+        self.refresh_external_state()?;
         if top_k == 0 {
             return Ok(vec![]);
         }
         let conn = self.pool.get()?;
-        if !self.ensure_embedding_cache(&conn)? {
-            return Ok(vec![]);
-        }
-        let mut ranked: Vec<(i64, f32)> = {
-            let inner = self.read_lock()?;
+        let Some(mut ranked) = self.read_loaded_cache(&conn, false, |inner| {
             inner
                 .embedding_cache
                 .iter()
                 .map(|(id, emb)| (*id, cosine_similarity(query_vec, emb)))
-                .collect()
+                .collect::<Vec<(i64, f32)>>()
+        })?
+        else {
+            return Ok(vec![]);
         };
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         ranked.truncate(top_k);
@@ -1619,6 +1944,7 @@ impl Store {
     /// The winner is decided by feedback evidence (`should_supersede`): the side with
     /// more demonstrated value wins and a tie goes to the newer memory.
     pub fn resolve_contradictions_for_id(&self, id: i64) -> Result<()> {
+        self.refresh_external_state()?;
         if self.config.contradiction_mode == ContradictionMode::Off {
             return Ok(());
         }
@@ -1815,60 +2141,82 @@ impl Store {
             );
         }
 
+        drop(inner);
+        self.after_unmonitored_write()?;
         Ok(())
     }
 
     /// Archive superseded rows and prune stale ones. Strictly scoped to
     /// `self.namespace`: another namespace sharing the same SQLite file is never touched.
     pub fn maintenance_pass(&self) -> Result<()> {
-        let conn = self.pool.get()?;
-        let mut inner = self.write_lock()?;
-        let ns = &self.namespace;
-
-        conn.execute(
-            "UPDATE memories
-             SET archived = 1
-             WHERE namespace = ?1
-               AND superseded_by IS NOT NULL
-               AND archived = 0",
-            params![ns],
+        self.refresh_external_state()?;
+        let ns = self.namespace.as_str();
+        self.with_write_connection(
+            |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                // Superseded rows are already absent from every cache (reloads skip
+                // `superseded_by IS NOT NULL`), so archiving them patches nothing.
+                tx.execute(
+                    "UPDATE memories
+                     SET archived = 1
+                     WHERE namespace = ?1
+                       AND superseded_by IS NOT NULL
+                       AND archived = 0",
+                    params![ns],
+                )?;
+                let to_delete: Vec<(i64, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, fingerprint FROM memories
+                         WHERE namespace = ?1
+                           AND archived = 1
+                           AND (strftime('%s', 'now') - created_at) > 7 * 86400
+                         UNION ALL
+                         SELECT id, fingerprint FROM memories
+                         WHERE namespace = ?1
+                           AND archived = 0
+                           AND superseded_by IS NULL
+                           AND reinforcement_count = 0
+                           AND importance_base < 0.12
+                           AND (strftime('%s', 'now') - created_at) > 30 * 86400",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![ns], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                        })?
+                        .filter_map(|r| r.ok())
+                        .collect();
+                    rows
+                };
+                for (del_id, _) in &to_delete {
+                    tx.execute(
+                        "DELETE FROM memories WHERE id = ?1 AND namespace = ?2",
+                        params![del_id, ns],
+                    )?;
+                }
+                let mut released = Vec::new();
+                for (_, fp) in &to_delete {
+                    if !fp.is_empty() && !fingerprint_still_live(&tx, ns, fp)? {
+                        released.push(fp.clone());
+                    }
+                }
+                tx.commit()?;
+                let deleted: Vec<i64> = to_delete.into_iter().map(|(id, _)| id).collect();
+                Ok((deleted, released))
+            },
+            |inner, (deleted, released)| {
+                for &id in deleted {
+                    inner.remove_from_cache(id);
+                }
+                for fp in released {
+                    inner.fingerprints.remove(fp);
+                }
+            },
         )?;
-
-        let mut stmt = conn.prepare(
-            "SELECT id, fingerprint FROM memories
-             WHERE namespace = ?1
-               AND archived = 1
-               AND (strftime('%s', 'now') - created_at) > 7 * 86400
-             UNION ALL
-             SELECT id, fingerprint FROM memories
-             WHERE namespace = ?1
-               AND archived = 0
-               AND superseded_by IS NULL
-               AND reinforcement_count = 0
-               AND importance_base < 0.12
-               AND (strftime('%s', 'now') - created_at) > 30 * 86400",
-        )?;
-        let to_delete: Vec<(i64, String)> = stmt
-            .query_map(params![ns], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        drop(stmt);
-
-        for (del_id, fp) in to_delete {
-            conn.execute(
-                "DELETE FROM memories WHERE id = ?1 AND namespace = ?2",
-                params![del_id, ns],
-            )?;
-            inner.remove_from_cache(del_id);
-            release_fingerprint(&mut inner, &conn, ns, &fp)?;
-        }
-
         Ok(())
     }
 
     pub fn all(&self) -> Result<Vec<Memory>> {
+        self.refresh_external_state()?;
         let conn = self.pool.get()?;
         let ns = &self.namespace;
         let now: i64 =
@@ -1894,6 +2242,7 @@ impl Store {
     /// Sample up to `limit` live (`trial` / `active`) memories at random from this
     /// namespace. Used by the oracle to evaluate semantic consistency before ingestion.
     pub fn sample_namespace(&self, limit: usize) -> Result<Vec<Memory>> {
+        self.refresh_external_state()?;
         let conn = self.pool.get()?;
         let ns = &self.namespace;
         let now = now_ts();
@@ -1915,32 +2264,47 @@ impl Store {
     }
 
     pub fn forget(&self, id: i64) -> Result<bool> {
-        let conn = self.pool.get()?;
-        let mut inner = self.write_lock()?;
-        let ns = &self.namespace;
-        // Scoped to this namespace: an id owned by another namespace is "not found".
-        let fp: Option<String> = conn
-            .query_row(
-                "SELECT fingerprint FROM memories WHERE id = ?1 AND namespace = ?2",
-                params![id, ns],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(fp) = fp else {
-            return Ok(false);
-        };
-        let rows = conn.execute(
-            "DELETE FROM memories WHERE id = ?1 AND namespace = ?2",
-            params![id, ns],
+        self.refresh_external_state()?;
+        let ns = self.namespace.as_str();
+        let outcome = self.with_write_connection(
+            |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                // Scoped to this namespace: an id owned by another namespace is "not found".
+                let fp: Option<String> = tx
+                    .query_row(
+                        "SELECT fingerprint FROM memories WHERE id = ?1 AND namespace = ?2",
+                        params![id, ns],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(fp) = fp else {
+                    return Ok(None);
+                };
+                let rows = tx.execute(
+                    "DELETE FROM memories WHERE id = ?1 AND namespace = ?2",
+                    params![id, ns],
+                )?;
+                if rows == 0 {
+                    return Ok(None);
+                }
+                let release = !fp.is_empty() && !fingerprint_still_live(&tx, ns, &fp)?;
+                tx.commit()?;
+                Ok(Some((fp, release)))
+            },
+            |inner, outcome| {
+                if let Some((fp, release)) = outcome {
+                    inner.remove_from_cache(id);
+                    if *release {
+                        inner.fingerprints.remove(fp);
+                    }
+                }
+            },
         )?;
-        if rows > 0 {
-            inner.remove_from_cache(id);
-            release_fingerprint(&mut inner, &conn, ns, &fp)?;
-        }
-        Ok(rows > 0)
+        Ok(outcome.is_some())
     }
 
     pub fn count(&self) -> Result<i64> {
+        self.refresh_external_state()?;
         let conn = self.pool.get()?;
         Ok(conn.query_row(
             "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND archived = 0",
@@ -1950,23 +2314,31 @@ impl Store {
     }
 
     pub fn clear(&self) -> Result<()> {
-        let conn = self.pool.get()?;
-        let mut inner = self.write_lock()?;
-        conn.execute(
-            "DELETE FROM memories WHERE namespace = ?1",
-            params![self.namespace],
-        )?;
-        inner.embedding_cache.clear();
-        inner.hidden.clear();
-        inner.verified.clear();
-        inner.embedding_cache_loaded = true; // empty store is coherent â€” no load needed
-        inner.fingerprints.clear();
-        inner.hnsw = None;
-        inner.hnsw_dirty = false;
-        Ok(())
+        self.refresh_external_state()?;
+        self.with_write_connection(
+            |conn| {
+                conn.execute(
+                    "DELETE FROM memories WHERE namespace = ?1",
+                    params![self.namespace],
+                )?;
+                Ok(())
+            },
+            |inner, _| {
+                // The namespace is now empty, so empty caches are loaded, coherent caches.
+                inner.embedding_cache.clear();
+                inner.hidden.clear();
+                inner.verified.clear();
+                inner.embedding_cache_loaded = true;
+                inner.fingerprints.clear();
+                inner.fingerprints_loaded = true;
+                inner.hnsw = None;
+                inner.hnsw_dirty = false;
+            },
+        )
     }
 
     pub fn export_namespace(&self) -> Result<serde_json::Value> {
+        self.refresh_external_state()?;
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(
             "SELECT content, trust_ema, reinforcement_count, importance_base, confidence, created_at
@@ -2024,6 +2396,7 @@ impl Store {
         confidence: f32,
         created_at: Option<i64>,
     ) -> Result<()> {
+        self.refresh_external_state()?;
         if ids.is_empty() {
             return Ok(());
         }
@@ -2048,7 +2421,6 @@ impl Store {
         // Live rows take the state their (imported) counts imply; hidden rows stay hidden
         // and imported rows start with no failure evidence.
         let live_state = derive_live_state(reinforcement_count, 0);
-        let conn = self.pool.get()?;
         let placeholders = ids
             .iter()
             .map(|id| id.to_string())
@@ -2066,30 +2438,36 @@ impl Store {
                                     THEN ?7 ELSE store_state END
              WHERE namespace = ?6 AND id IN ({placeholders})"
         );
-        conn.execute(
-            &query,
-            params![
-                trust_ema,
-                reinforcement_count,
-                importance_base,
-                confidence,
-                created_at,
-                self.namespace,
-                live_state
-            ],
-        )?;
-        drop(conn);
-        let mut inner = self.write_lock()?;
-        if inner.embedding_cache_loaded {
-            for &id in ids {
-                if reinforcement_count > 0 {
-                    inner.verified.insert(id);
-                } else {
-                    inner.verified.remove(&id);
+        // Hidden states are left alone and trial <-> active stays live, so only the
+        // `verified` set (evidence = the imported success count) needs patching.
+        self.with_write_connection(
+            |conn| {
+                conn.execute(
+                    &query,
+                    params![
+                        trust_ema,
+                        reinforcement_count,
+                        importance_base,
+                        confidence,
+                        created_at,
+                        self.namespace,
+                        live_state
+                    ],
+                )?;
+                Ok(())
+            },
+            |inner, _| {
+                if inner.embedding_cache_loaded {
+                    for &id in ids {
+                        if reinforcement_count > 0 {
+                            inner.verified.insert(id);
+                        } else {
+                            inner.verified.remove(&id);
+                        }
+                    }
                 }
-            }
-        }
-        Ok(())
+            },
+        )
     }
 
     /// Maximal Marginal Relevance reranking.
@@ -4398,5 +4776,307 @@ mod tests {
         exercise_scan_only_callers(&store, &query);
         assert!(store.inner.read().unwrap().embedding_cache_loaded);
         assert_search_builds_hnsw_and_is_accurate(&store, &query);
+    }
+
+    // ---- single-process cache coherence ---------------------------------------------
+
+    /// Tiny deterministic PRNG so stress tests need no extra dependencies.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+    }
+
+    fn live_ids(store: &Store) -> Vec<i64> {
+        let conn = store.pool.get().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM memories
+                 WHERE namespace = ?1 AND archived = 0 AND superseded_by IS NULL
+                 ORDER BY id",
+            )
+            .unwrap();
+        let ids = stmt
+            .query_map(params![store.namespace], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        ids
+    }
+
+    /// Every SQLite-derived in-memory value must equal what a cold reload would build.
+    /// Requires a warm cache: checking an unloaded cache would prove nothing.
+    fn assert_cache_coherent(store: &Store) {
+        let conn = store.pool.get().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, store_state, reinforcement_count + failure_count, fingerprint
+                 FROM memories
+                 WHERE namespace = ?1 AND archived = 0 AND superseded_by IS NULL
+                 ORDER BY id",
+            )
+            .unwrap();
+        let rows: Vec<(i64, String, i64, String)> = stmt
+            .query_map(params![store.namespace], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let inner = store.inner.read().unwrap();
+        assert!(
+            inner.embedding_cache_loaded,
+            "cache must be warm for this check"
+        );
+
+        let mut cached: Vec<i64> = inner.embedding_cache.iter().map(|(id, _)| *id).collect();
+        let n = cached.len();
+        cached.sort_unstable();
+        cached.dedup();
+        assert_eq!(cached.len(), n, "duplicate ids in embedding_cache");
+        let db_ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+        assert_eq!(cached, db_ids, "embedding_cache ids diverged from SQLite");
+
+        let in_cache = |id: &&i64| cached.binary_search(id).is_ok();
+        let hidden: HashSet<i64> = inner.hidden.iter().filter(in_cache).copied().collect();
+        let db_hidden: HashSet<i64> = rows
+            .iter()
+            .filter(|r| !is_live_state(&r.1))
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(hidden, db_hidden, "hidden set diverged from store_state");
+        let verified: HashSet<i64> = inner.verified.iter().filter(in_cache).copied().collect();
+        let db_verified: HashSet<i64> = rows.iter().filter(|r| r.2 > 0).map(|r| r.0).collect();
+        assert_eq!(
+            verified, db_verified,
+            "verified set diverged from feedback counts"
+        );
+
+        if inner.fingerprints_loaded {
+            let db_fps: HashSet<String> = rows
+                .iter()
+                .filter(|r| !r.3.is_empty())
+                .map(|r| r.3.clone())
+                .collect();
+            assert_eq!(inner.fingerprints, db_fps, "fingerprint set diverged");
+        }
+    }
+
+    fn assert_unique_ids(results: &[Memory], what: &str) {
+        let mut ids: Vec<i64> = results.iter().map(|m| m.id).collect();
+        let n = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "{what} returned a memory twice");
+    }
+
+    fn stress_config() -> ScoringConfig {
+        ScoringConfig {
+            hnsw_threshold: 8,
+            trial_cap: 256,
+            ..ScoringConfig::default()
+        }
+    }
+
+    /// Mixed concurrent writers and readers on clones of one file-backed store. Every
+    /// write is this store's own, so the warm caches must match SQLite exactly at the end,
+    /// and no read may ever return the same memory twice.
+    #[test]
+    fn concurrent_own_writes_keep_warm_caches_coherent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coherent.db");
+        let store =
+            Store::open_ns_with_config(path.to_str().unwrap(), "default", stress_config()).unwrap();
+        for i in 0..12 {
+            store
+                .insert(&format!("seed {i}"), &circle_vec(i as f32 * 0.25))
+                .unwrap();
+        }
+        assert!(store.max_similarity(&circle_vec(0.0)).unwrap() > 0.9);
+
+        let handles: Vec<_> = (0..6u64)
+            .map(|t| {
+                let s = store.clone();
+                std::thread::spawn(move || {
+                    let mut rng = Lcg(t + 1);
+                    for n in 0..60 {
+                        let pick = |rng: &mut Lcg| {
+                            let ids = live_ids(&s);
+                            (!ids.is_empty()).then(|| ids[rng.next() as usize % ids.len()])
+                        };
+                        match (t + n) % 6 {
+                            0 | 1 => {
+                                let theta = (rng.next() % 628) as f32 / 100.0;
+                                s.insert(&format!("t{t} n{n}"), &circle_vec(theta)).unwrap();
+                            }
+                            2 => {
+                                if let Some(id) = pick(&mut rng) {
+                                    s.forget(id).unwrap();
+                                }
+                            }
+                            3 => {
+                                if let Some(id) = pick(&mut rng) {
+                                    s.penalize_if_used(&[id], 1.0).unwrap();
+                                    s.unquarantine(id).unwrap();
+                                }
+                            }
+                            4 => {
+                                if let Some(id) = pick(&mut rng) {
+                                    s.reinforce_declared(id, Some(&format!("s{t}-{n}")))
+                                        .unwrap();
+                                }
+                            }
+                            _ => {
+                                let q = circle_vec((rng.next() % 628) as f32 / 100.0);
+                                assert_unique_ids(&s.search(&q, 64, true).unwrap(), "search");
+                                assert_unique_ids(&s.search_plain(&q, 64).unwrap(), "search_plain");
+                                s.max_similarity(&q).unwrap();
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        store.refresh_external_state().unwrap();
+        store.max_similarity(&circle_vec(0.0)).unwrap();
+        assert_cache_coherent(&store);
+    }
+
+    /// `remember` checks the (cached) fingerprint set and inserts later. Another
+    /// connection can store the same text in between; the insert must re-check inside
+    /// its own write transaction instead of creating a duplicate row.
+    #[test]
+    fn insert_if_new_rechecks_the_fingerprint_inside_the_write_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dedup.db");
+        let path = path.to_str().unwrap();
+        let a = Store::open_ns(path, "default").unwrap();
+        let b = Store::open_ns(path, "default").unwrap();
+        let meta = QualityMeta::default_active("same lesson from two writers");
+        assert!(!a.fingerprint_exists(&meta.fingerprint).unwrap());
+
+        let id_b = b
+            .insert_with_quality_if_new("same lesson from two writers", &[1.0, 0.0], &meta)
+            .unwrap();
+        assert!(id_b.is_some());
+        let id_a = a
+            .insert_with_quality_if_new("same lesson from two writers", &[1.0, 0.0], &meta)
+            .unwrap();
+        assert_eq!(id_a, None, "the second writer must see the first one's row");
+        assert_eq!(a.count().unwrap(), 1);
+        assert!(a.fingerprint_exists(&meta.fingerprint).unwrap());
+        // The plain insert keeps its unconditional contract.
+        a.insert_with_quality("same lesson from two writers", &[1.0, 0.0], &meta)
+            .unwrap();
+        assert_eq!(a.count().unwrap(), 2);
+    }
+
+    /// Own `forget`, `clear`, `maintenance_pass` and `update_imported_metadata` run on the
+    /// monitor connection and patch the caches; they used to go through the pool and
+    /// drop every cache (a full reload and HNSW rebuild after each call).
+    #[test]
+    fn own_deletes_and_imports_patch_warm_caches_instead_of_dropping_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("warm.db");
+        let store = Store::open_ns(path.to_str().unwrap(), "default").unwrap();
+        let ids: Vec<i64> = (0..5)
+            .map(|i| {
+                store
+                    .insert(&format!("warm {i}"), &circle_vec(i as f32))
+                    .unwrap()
+            })
+            .collect();
+        store.max_similarity(&circle_vec(0.0)).unwrap();
+        let warm = |s: &Store| s.inner.read().unwrap().embedding_cache_loaded;
+        assert!(warm(&store));
+
+        assert!(store.forget(ids[0]).unwrap());
+        assert!(warm(&store), "forget dropped the cache");
+        assert_cache_coherent(&store);
+
+        store
+            .update_imported_metadata(&[ids[1]], Some(0.9), 3, 0.9, 0.9, None)
+            .unwrap();
+        assert!(warm(&store), "import metadata dropped the cache");
+        assert_cache_coherent(&store);
+
+        store
+            .pool
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE memories SET importance_base = 0.05, created_at = created_at - 40 * 86400
+                 WHERE id = ?1",
+                params![ids[2]],
+            )
+            .unwrap();
+        store.max_similarity(&circle_vec(0.0)).unwrap(); // observe the raw write, reload
+        store.maintenance_pass().unwrap();
+        assert!(warm(&store), "maintenance dropped the cache");
+        assert_eq!(live_ids(&store), vec![ids[1], ids[3], ids[4]]);
+        assert_cache_coherent(&store);
+
+        store.clear().unwrap();
+        assert!(warm(&store));
+        assert_cache_coherent(&store);
+        let again = store.insert("warm 3", &circle_vec(3.0)).unwrap();
+        assert!(again > ids[4]);
+        assert_cache_coherent(&store);
+    }
+
+    /// A second store on the same file stands in for another process: its commits force
+    /// invalidations and lazy reloads while this store's threads read and write.
+    #[test]
+    fn external_commits_during_concurrent_use_never_duplicate_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("external.db");
+        let path = path.to_str().unwrap().to_string();
+        let store = Store::open_ns_with_config(&path, "default", stress_config()).unwrap();
+        let external = Store::open_ns_with_config(&path, "default", stress_config()).unwrap();
+
+        let mut handles: Vec<_> = (0..4u64)
+            .map(|t| {
+                let s = store.clone();
+                std::thread::spawn(move || {
+                    let mut rng = Lcg(t + 11);
+                    for n in 0..30 {
+                        let q = circle_vec((rng.next() % 628) as f32 / 100.0);
+                        if (t + n) % 2 == 0 {
+                            s.insert(&format!("own t{t} n{n}"), &q).unwrap();
+                        } else {
+                            assert_unique_ids(&s.search(&q, 64, false).unwrap(), "search");
+                            s.fingerprint_exists("absent").unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        handles.push(std::thread::spawn(move || {
+            for n in 0..30 {
+                let id = external
+                    .insert(&format!("external {n}"), &circle_vec(n as f32 * 0.1))
+                    .unwrap();
+                if n % 3 == 0 {
+                    external.forget(id).unwrap();
+                }
+            }
+        }));
+        for h in handles {
+            h.join().unwrap();
+        }
+        store.refresh_external_state().unwrap();
+        store.max_similarity(&circle_vec(0.0)).unwrap();
+        assert_cache_coherent(&store);
+        // 4 threads x 15 own inserts, plus 30 external inserts minus 10 forgotten.
+        let expected = 4 * 15 + 30 - 10;
+        assert_eq!(store.count().unwrap(), expected);
     }
 }
