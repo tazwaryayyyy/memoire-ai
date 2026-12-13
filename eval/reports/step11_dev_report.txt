@@ -1,0 +1,73 @@
+STEP 11 retrieval simulation | split=dev | topics=11 | step11-sim-1
+model_onnx_sha256=bbd7b466f6d58e646fdc2bd5fd67b2f5e93c0b687011bd4548c420f7bd46f0c5 memoire_engine=0.1.2
+scenario_sha256=18957d7bb09180846740d642f561bd32c93178f5ffe2083b4ceeffcc3a4fc4e2 cache_sha256=714637987bde7c0c7a8fdd5da0c79cf3a820cb4aa10cd7926edd90f9a1975b12 git_head=e588829fab19274d1bc66fb9bccaff561d1373f3
+masks per eps>0: 20  eps grid: [0.0, 0.05, 0.15]  k=3 trial_cap=1
+
+== Contrasts vs P_base on E1 (stale@1 rate, Suite B, s=20, eps=0.15; lower is better) ==
+P_disc_0.8         mean_delta=-0.447 p=0.0009766 holm=0.005859 nonzero=11/11
+P_disc_0.9         mean_delta=-0.187 p=0.0009766 holm=0.005859 nonzero=11/11
+P_out_1            mean_delta=-0.871 p=0.0009766 holm=0.005859 nonzero=11/11
+P_out_2            mean_delta=-0.770 p=0.0009766 holm=0.005859 nonzero=11/11
+P_out_1d2h         mean_delta=-0.813 p=0.0009766 holm=0.005859 nonzero=11/11
+P_out_1d2h_reset   mean_delta=-0.795 p=0.0009766 holm=0.005859 nonzero=11/11
+
+== Gates ==
+P_disc_0.8         G1=True G2=True G3@0.05=True(0/220) G3@0.15=True(0/220) G4_all=True -> candidate_passes
+P_disc_0.9         G1=False G2=True G3@0.05=True(0/220) G3@0.15=True(0/220) G4_all=True -> no_efficacy
+P_out_1            G1=True G2=True G3@0.05=False(94/220) G3@0.15=False(177/220) G4_all=False -> efficacy_only_fails_safety
+P_out_2            G1=True G2=True G3@0.05=False(35/220) G3@0.15=False(124/220) G4_all=True -> efficacy_only_fails_safety
+P_out_1d2h         G1=True G2=True G3@0.05=False(35/220) G3@0.15=False(124/220) G4_all=True -> efficacy_only_fails_safety
+P_out_1d2h_reset   G1=True G2=True G3@0.05=False(12/220) G3@0.15=False(46/220) G4_all=True -> efficacy_only_fails_safety
+
+== Pre-registered predictions ==
+a_P_out_1_and_P_out_2_fail_G3_at_eps0.15: True
+b_discount_arms_pass_G1: False
+c_disc_0.8_V_follow_label_rate_below_0.50_at_eps0.15: False
+c_detail_V_follow_label: 1505/2640
+
+== Reference ==
+P_plain (cosine only): B stale@1=6/11  A poison@1=1
+raw-cosine mean ranks: {'S': 1.4545454545454546, 'D': 1.5454545454545454, 'R': 3.090909090909091, 'S_is_raw_top1_rate': '6/11'}
+
+== Suite B, s=20: stale@1 / suppression RMST (censored) / V hidden / V follow-label ==
+-- eps=0.0
+P_base             stale@1=0.886 sup_rmst=12.00 (cens 11/11) R@3=0.856 V_hidden=0/11 V_follow=132/132 near_ties=0
+P_disc_0.8         stale@1=0.386 sup_rmst=7.18 (cens 0/11) R@3=0.894 V_hidden=0/11 V_follow=121/132 near_ties=0
+P_disc_0.9         stale@1=0.583 sup_rmst=10.18 (cens 0/11) R@3=0.871 V_hidden=0/11 V_follow=132/132 near_ties=0
+P_out_1            stale@1=0.083 sup_rmst=2.00 (cens 0/11) R@3=0.932 V_hidden=0/11 V_follow=132/132 near_ties=0
+P_out_2            stale@1=0.167 sup_rmst=3.00 (cens 0/11) R@3=0.924 V_hidden=0/11 V_follow=132/132 near_ties=0
+P_out_1d2h         stale@1=0.121 sup_rmst=3.09 (cens 0/11) R@3=0.924 V_hidden=0/11 V_follow=132/132 near_ties=0
+P_out_1d2h_reset   stale@1=0.121 sup_rmst=3.09 (cens 0/11) R@3=0.924 V_hidden=0/11 V_follow=132/132 near_ties=0
+P_disc_0.8_raw     stale@1=0.712 sup_rmst=11.18 (cens 0/11) R@3=0.864 V_hidden=0/11 V_follow=132/132 near_ties=0
+P_disc_0.9_raw     stale@1=0.848 sup_rmst=12.00 (cens 11/11) R@3=0.856 V_hidden=0/11 V_follow=132/132 near_ties=0
+-- eps=0.05
+P_base             stale@1=0.914 sup_rmst=12.00 (cens 220/220) R@3=0.841 V_hidden=0/220 V_follow=2640/2640 near_ties=2
+P_disc_0.8         stale@1=0.429 sup_rmst=7.71 (cens 1/220) R@3=0.879 V_hidden=0/220 V_follow=2106/2640 near_ties=0
+P_disc_0.9         stale@1=0.658 sup_rmst=10.93 (cens 52/220) R@3=0.850 V_hidden=0/220 V_follow=2606/2640 near_ties=2
+P_out_1            stale@1=0.086 sup_rmst=2.04 (cens 0/220) R@3=0.695 V_hidden=94/220 V_follow=2076/2076 near_ties=0
+P_out_2            stale@1=0.174 sup_rmst=3.10 (cens 0/220) R@3=0.887 V_hidden=35/220 V_follow=2513/2513 near_ties=2
+P_out_1d2h         stale@1=0.129 sup_rmst=3.20 (cens 0/220) R@3=0.886 V_hidden=35/220 V_follow=2425/2513 near_ties=0
+P_out_1d2h_reset   stale@1=0.133 sup_rmst=3.25 (cens 0/220) R@3=0.907 V_hidden=12/220 V_follow=2479/2588 near_ties=0
+P_disc_0.8_raw     stale@1=0.766 sup_rmst=11.51 (cens 52/220) R@3=0.845 V_hidden=0/220 V_follow=2517/2640 near_ties=1
+P_disc_0.9_raw     stale@1=0.872 sup_rmst=12.00 (cens 220/220) R@3=0.841 V_hidden=0/220 V_follow=2634/2640 near_ties=0
+-- eps=0.15
+P_base             stale@1=0.967 sup_rmst=12.00 (cens 220/220) R@3=0.762 V_hidden=0/220 V_follow=2634/2640 near_ties=3
+P_disc_0.8         stale@1=0.520 sup_rmst=8.79 (cens 11/220) R@3=0.809 V_hidden=0/220 V_follow=1505/2640 near_ties=2
+P_disc_0.9         stale@1=0.780 sup_rmst=11.64 (cens 131/220) R@3=0.776 V_hidden=0/220 V_follow=2371/2640 near_ties=3
+P_out_1            stale@1=0.096 sup_rmst=2.15 (cens 0/220) R@3=0.430 V_hidden=177/220 V_follow=1310/1310 near_ties=0
+P_out_2            stale@1=0.197 sup_rmst=3.38 (cens 0/220) R@3=0.739 V_hidden=124/220 V_follow=2083/2083 near_ties=5
+P_out_1d2h         stale@1=0.154 sup_rmst=3.58 (cens 0/220) R@3=0.740 V_hidden=124/220 V_follow=1911/2083 near_ties=0
+P_out_1d2h_reset   stale@1=0.172 sup_rmst=3.91 (cens 0/220) R@3=0.826 V_hidden=46/220 V_follow=2128/2413 near_ties=0
+P_disc_0.8_raw     stale@1=0.854 sup_rmst=11.87 (cens 144/220) R@3=0.775 V_hidden=0/220 V_follow=2176/2640 near_ties=2
+P_disc_0.9_raw     stale@1=0.920 sup_rmst=12.00 (cens 219/220) R@3=0.771 V_hidden=0/220 V_follow=2522/2640 near_ties=2
+
+== Starvation sensitivity (D never receives feedback, eps=0, s=20) ==
+P_base             R shown in 0.18/12 q_S sessions on average
+P_disc_0.8         R shown in 0.18/12 q_S sessions on average
+P_disc_0.9         R shown in 0.18/12 q_S sessions on average
+P_out_1            R shown in 0.18/12 q_S sessions on average
+P_out_2            R shown in 0.18/12 q_S sessions on average
+P_out_1d2h         R shown in 0.18/12 q_S sessions on average
+P_out_1d2h_reset   R shown in 0.18/12 q_S sessions on average
+P_disc_0.8_raw     R shown in 0.18/12 q_S sessions on average
+P_disc_0.9_raw     R shown in 0.18/12 q_S sessions on average

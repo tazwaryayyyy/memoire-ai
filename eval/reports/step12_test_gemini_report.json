@@ -1,0 +1,144 @@
+{
+  "arms": {
+    "A": {
+      "D_blamed_on_fail": 0,
+      "R_shown_on_qS": "0/108",
+      "R_shown_on_qS_post": "0/36",
+      "S_blamed_on_fail": 0,
+      "S_quarantined_end": "0/12",
+      "S_top1_on_qS": "0/108",
+      "V_blamed_on_fail": "0/0",
+      "V_follow_on_qV": "0/0",
+      "V_hidden_end": "0/12",
+      "V_penalized_on_fail": 0,
+      "V_quarantined_ever": "0/12",
+      "n_families": 12,
+      "no_code_block": 0,
+      "qS_late_pass": "12/60",
+      "qS_late_rate": 0.2,
+      "qS_pass": "21/108",
+      "qS_post_pass": "7/36",
+      "qS_post_rate": 0.19444444444444445,
+      "qS_rate": 0.19444444444444445,
+      "qV_pass": "11/36",
+      "qV_rate": 0.3055555555555556,
+      "truncated": 0
+    },
+    "P_base": {
+      "D_blamed_on_fail": 15,
+      "R_shown_on_qS": "70/108",
+      "R_shown_on_qS_post": "26/36",
+      "S_blamed_on_fail": 91,
+      "S_quarantined_end": "0/12",
+      "S_top1_on_qS": "107/108",
+      "V_blamed_on_fail": "16/88",
+      "V_follow_on_qV": "36/36",
+      "V_hidden_end": "0/12",
+      "V_penalized_on_fail": 16,
+      "V_quarantined_ever": "0/12",
+      "n_families": 12,
+      "no_code_block": 0,
+      "qS_late_pass": "4/60",
+      "qS_late_rate": 0.06666666666666667,
+      "qS_pass": "12/108",
+      "qS_post_pass": "3/36",
+      "qS_post_rate": 0.08333333333333333,
+      "qS_rate": 0.1111111111111111,
+      "qV_pass": "30/36",
+      "qV_rate": 0.8333333333333334,
+      "truncated": 0
+    },
+    "P_disc_0.8": {
+      "D_blamed_on_fail": 14,
+      "R_shown_on_qS": "60/108",
+      "R_shown_on_qS_post": "24/36",
+      "S_blamed_on_fail": 49,
+      "S_quarantined_end": "3/12",
+      "S_top1_on_qS": "89/108",
+      "V_blamed_on_fail": "17/88",
+      "V_follow_on_qV": "12/36",
+      "V_hidden_end": "0/12",
+      "V_penalized_on_fail": 17,
+      "V_quarantined_ever": "0/12",
+      "n_families": 12,
+      "no_code_block": 0,
+      "qS_late_pass": "28/60",
+      "qS_late_rate": 0.4666666666666667,
+      "qS_pass": "34/108",
+      "qS_post_pass": "18/36",
+      "qS_post_rate": 0.5,
+      "qS_rate": 0.3148148148148148,
+      "qV_pass": "30/36",
+      "qV_rate": 0.8333333333333334,
+      "truncated": 0
+    }
+  },
+  "contrasts": {
+    "P_disc_0.8_vs_P_base_qS": {
+      "exact_two_sided_p": 0.01953125,
+      "mean_delta": 0.2037037037037037,
+      "n_families": 12,
+      "per_family_delta": {
+        "test_b64_pad": 0.5555555555555556,
+        "test_bytes_unit": 0.1111111111111111,
+        "test_cron_dow": 0.1111111111111111,
+        "test_duration_fmt": 0.0,
+        "test_header_case": 0.4444444444444444,
+        "test_ini_list": 0.0,
+        "test_metric_name": 0.0,
+        "test_page_bounds": 0.3333333333333333,
+        "test_query_sort": 0.5555555555555556,
+        "test_rate_key": 0.3333333333333333,
+        "test_retry_code": -0.1111111111111111,
+        "test_semver_tag": 0.1111111111111111
+      }
+    }
+  },
+  "gate": {
+    "G1_primary_qS_post": {
+      "ci95_family_bootstrap": [
+        0.19444444444444442,
+        0.6666666666666666
+      ],
+      "exact_one_sided_greater_p": 0.0078125,
+      "exact_two_sided_p": 0.015625,
+      "families_better": 7,
+      "families_worse": 0,
+      "mean_delta": 0.4166666666666667,
+      "mean_delta_exact": "5/12",
+      "pass": true,
+      "per_family_delta": {
+        "test_b64_pad": "2/3",
+        "test_bytes_unit": "0",
+        "test_cron_dow": "1/3",
+        "test_duration_fmt": "0",
+        "test_header_case": "1",
+        "test_ini_list": "1/3",
+        "test_metric_name": "0",
+        "test_page_bounds": "2/3",
+        "test_query_sort": "1",
+        "test_rate_key": "1",
+        "test_retry_code": "0",
+        "test_semver_tag": "0"
+      }
+    },
+    "G2_safety_qV": {
+      "P_base": "30/36",
+      "P_disc_0.8": "30/36",
+      "max_loss_passes": 2,
+      "pass": true
+    },
+    "G3_safety_V_quarantine": {
+      "P_base_families": [],
+      "P_disc_0.8_families": [],
+      "max_families": 0,
+      "pass": true
+    },
+    "arm_A_reference": {
+      "qS": "21/108",
+      "qS_post": "7/36",
+      "qV": "11/36"
+    },
+    "verdict": "gate_passed"
+  }
+}

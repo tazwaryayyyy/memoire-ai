@@ -50,6 +50,7 @@ def test_success_parses_text_usage_and_builds_request():
     url, headers, payload = seen[0]
     assert url == "https://x.test/v1/chat/completions"
     assert headers["Authorization"] == "Bearer SECRET-KEY"
+    assert headers["User-Agent"] == "memoire-eval/0.1"
     assert payload["temperature"] == 0.0 and payload["model"] == "m-1"
     assert "seed" not in payload  # default: Google compat endpoint 400s on unknown field "seed"
     assert set(payload) == {"model", "messages", "temperature", "max_tokens"}
