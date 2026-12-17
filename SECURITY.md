@@ -3,18 +3,18 @@
 Memoire is a pre-release (alpha), local-first library and tool set. This
 document states what its security boundaries are, and just as importantly what they are
 not. It was written from reading the code at commit `473437c` on `main` (`v0.1.1`); the notes on
-`memoire_unquarantine` were added from the `0.2.0` source.
+`memoire_unquarantine` and maintenance pruning were added from the `0.2.0` source (`eb81e18`, tag
+`v0.2.0`, the current release).
 The project has **not** had an external security audit or penetration test; a full
 `cargo audit` was not part of this document's verification.
 
 ## Supported Versions
 
-`0.1.2` (alpha) is the current release on PyPI (`memoire-engine`, `memoire-mcp`), crates.io
-(`memoire-engine`) and the Official MCP Registry; `0.1.0` and `0.1.1` are superseded. `0.2.0` is
-the version in this tree and is not published. Only the latest published
-release and the current tip of `main` receive fixes. Published versions are immutable and are
-not backported: a fix ships as a new version, and a fix made on `main` is not in a published
-release until such a version is released.
+`0.2.0` (alpha) is the current release on PyPI (`memoire-engine`, `memoire-mcp`), crates.io
+(`memoire-engine`) and the Official MCP Registry; `0.1.0`, `0.1.1` and `0.1.2` are superseded.
+Only `0.2.x` (currently `0.2.0`) and the current tip of `main` receive fixes. Published versions
+are immutable and are not backported: a fix ships as a new version, and a fix made on `main` is
+not in a published release until such a version is released.
 
 ## Reporting a Vulnerability
 
@@ -137,8 +137,10 @@ in-range trust. Use opt-in only for snapshots you exported yourself.
   `src/` calls `VACUUM` or `wal_checkpoint`. Deleted content, and embedding blobs, can
   therefore remain in free pages of the database file and in the WAL until overwritten.
   Contradiction resolution is not an immediate delete: a loser judged by the lexical
-  heuristic is **quarantined** and kept; a loser judged by an ONNX NLI model is **archived**,
-  and maintenance pruning later deletes archived rows (after seven days).
+  heuristic is **quarantined** and kept by that step; a loser judged by an ONNX NLI model is
+  **archived**, and maintenance pruning later deletes archived rows (after seven days).
+  Maintenance (opt-in) also deletes rows older than 30 days that have no reinforcement and an
+  ingest score below 0.12, including quarantined ones.
   If you must remove data from disk, stop all Memoire processes and then, for example,
   run `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;` with the `sqlite3` CLI, or export the
   wanted namespace and import it into a fresh file. Backups, filesystem snapshots and SSD
@@ -160,7 +162,7 @@ in-range trust. Use opt-in only for snapshots you exported yourself.
   Runtime; it is not a legal review.
 - Python dependencies for source checkouts of the MCP server are pinned in
   `mcp-server/uv.lock` (`uv sync --locked`). The published `memoire-mcp` packages do not
-  use that lockfile: `0.1.0` declares `mcp[cli]==1.27.1`, `0.1.1` and `0.1.2` declare
+  use that lockfile: `0.1.0` declares `mcp[cli]==1.27.1`, `0.1.1`, `0.1.2` and `0.2.0` declare
   `mcp[cli]>=1.30.0,<2`, and their other dependencies resolve at install time. Dependency
   advisories that affect a published artifact can only be addressed by publishing a new
   version.

@@ -5,9 +5,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Build](https://github.com/tazwaryayyyy/memoire-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/tazwaryayyyy/memoire-ai/actions)
 
-> **Status: alpha. This source tree is `0.2.0`.** `0.1.2` is published on [PyPI (`memoire-engine` / `memoire-mcp`)](https://pypi.org/project/memoire-mcp/), [crates.io (`memoire-engine`)](https://crates.io/crates/memoire-engine), and the [Official MCP Registry](https://registry.modelcontextprotocol.io/).
-> Until those registries list `0.2.0`, it is unreleased and the install commands below give you
-> `0.1.2` ([what changed](CHANGELOG.md)).
+> **Status: alpha. `0.2.0` is published** on [PyPI (`memoire-engine` / `memoire-mcp`)](https://pypi.org/project/memoire-mcp/), [crates.io (`memoire-engine`)](https://crates.io/crates/memoire-engine), and the [Official MCP Registry](https://registry.modelcontextprotocol.io/)
+> ([what changed](CHANGELOG.md)).
 > Prebuilt Python wheels cover Linux `x86_64` (`manylinux_2_28`), macOS `arm64`, and
 > Windows `x86_64` only. The unrelated PyPI project `memoire` is a different package; do not
 > install it expecting this one.
@@ -78,9 +77,9 @@ tests only.
 
 | Component | Path | Status |
 |---|---|---|
-| Rust core (`memoire-engine`, lib name `memoire`) | `src/` | **Supported** (`crates.io` `0.1.2`) |
-| Python SDK (`memoire-engine`, `import memoire_engine`) | `bindings/python/` | **Supported** (PyPI `0.1.2`: Linux `x86_64`, macOS `arm64`, Windows `x86_64`) |
-| MCP server (`memoire-mcp`, `python -m memoire_mcp`) | `mcp-server/` | **Supported** (PyPI `0.1.2` & Official MCP Registry) |
+| Rust core (`memoire-engine`, lib name `memoire`) | `src/` | **Supported** (`crates.io` `0.2.0`) |
+| Python SDK (`memoire-engine`, `import memoire_engine`) | `bindings/python/` | **Supported** (PyPI `0.2.0`: Linux `x86_64`, macOS `arm64`, Windows `x86_64`) |
+| MCP server (`memoire-mcp`, `python -m memoire_mcp`) | `mcp-server/` | **Supported** (PyPI `0.2.0` & Official MCP Registry) |
 | CLI (`memoire-cli`) | `src/bin/cli.rs` | Secondary: tested, built from source |
 | C FFI (`libmemoire`, `include/memoire.h`) | `src/ffi.rs` | Secondary: header/ABI parity is tested; the Node and Go wrappers on top of it are not maintained. See [docs/FFI_GUIDE.md](docs/FFI_GUIDE.md) |
 | HTTP server (`memoire-server`) | `src/bin/memoire_server.rs` | **Experimental, local-only** (loopback bind, no option to change it) |
@@ -159,7 +158,7 @@ with Memoire("agent.db", namespace="billing-agent") as m:
 
 ### Rust
 
-Published on crates.io as `memoire-engine` (`0.1.2`; `cargo add memoire-engine`). The library
+Published on crates.io as `memoire-engine` (`0.2.0`; `cargo add memoire-engine`). The library
 target is named `memoire`:
 
 ```rust
@@ -343,9 +342,10 @@ Run after each `remember()` for each new chunk, against live `trial`/`active` an
    Ingest importance is not consulted.
 4. The loser is hidden. Only a model-backed verdict **archives** it (`archived = 1`,
    `superseded_by` set; maintenance deletes archived rows after seven days). A lexical-only
-   or `Legacy` verdict **quarantines** it instead: hidden from default recall, never
-   deleted, restored with `unquarantine` (CLI: `memoire-cli unquarantine <ID>`; MCP:
-   `memoire_unquarantine`, admin-gated). Restoring the loser does not resolve the
+   or `Legacy` verdict **quarantines** it instead: hidden from default recall, not
+   deleted by this step, restored with `unquarantine` (CLI: `memoire-cli unquarantine <ID>`; MCP:
+   `memoire_unquarantine`, admin-gated). Opt-in maintenance can still prune some quarantined
+   rows (see [Architecture](docs/ARCHITECTURE.md#background-maintenance-scheduler-component-6)). Restoring the loser does not resolve the
    contradiction: **both memories are then live**, until you `forget` one or a later check
    hides one again.
 
@@ -481,7 +481,8 @@ resolve inside `MEMOIRE_ALLOWED_PATHS` (default: the server's working directory)
 
 ## Evidence so far
 
-Two pre-registered held-out runs exist. The primary one, Step 8d, is the only end-to-end
+Two pre-registered held-out LLM runs exist (Step 8d and Step 12), plus one simulation without
+an LLM (Step 11). The primary one, Step 8d, is the only end-to-end
 test of the shipped system against no memory and plain vector retrieval (plan in
 [`eval/PREREGISTRATION_8d.md`](eval/PREREGISTRATION_8d.md), frozen at git tag `prereg-8d`;
 method, tables, hashes and caveats in
@@ -516,10 +517,21 @@ condition), one seed, conflicting lessons plus one deliberately wrong "poison" l
 - The comparison covers one model and lessons written by this project; the poison lesson
   is wrong by design. With 8 families the statistical test has very little power.
 
+### Step 11: retrieval simulation (no LLM)
+
+A deterministic simulator with real embeddings and simulated feedback, pre-registered at tag
+`prereg-step11-retrieval` and run on 24 held-out topics against `memoire-engine` `0.1.2`
+([protocol](eval/PREREGISTRATION_step11_retrieval.md),
+[report](eval/reports/step11_test_report.txt)). `P_disc_0.8` was the only one of six candidate rules
+to pass every gate. At 15% simulated feedback error it also labelled the still-valid note `follow`
+in only 53.5% of checks. This is not a measurement of any agent's task success.
+
 ### Step 12: a simulated trust rule that is not shipped
 
-A later pre-registered run (tag `prereg-step12-llm`, commit `cf747df`; its protocol and report
-are not part of this tree) asked a narrower question: after a heavily trusted note goes stale,
+A later pre-registered run (tag `prereg-step12-llm`, commit `cf747df`;
+[protocol](eval/PREREGISTRATION_step12_llm.md),
+[aggregate report](eval/reports/step12_test_gemini_report.json); raw transcripts are not
+committed) asked a narrower question: after a heavily trusted note goes stale,
 does discounting old feedback recover better than the current rule? The current rule is
 `P_base`. `P_disc_0.8` multiplies both feedback counters by 0.8 before adding each new event.
 Model `gemini-3.5-flash-lite`, temperature 0, 12 unseen task families x 12 sessions x 3 arms
@@ -558,8 +570,8 @@ Model `gemini-3.5-flash-lite`, temperature 0, 12 unseen task families x 12 sessi
    outcome feedback can act. Consequences to be aware of: with no feedback history every
    memory is unverified, so a default recall returns **at most one result**; raise
    `trial_cap` (or pass `trial_cap=` in Python) for no-feedback use. Hidden `shadow` rows
-   (only under `AdmissionMode::QualityGate`) are promoted by `Store::promote_shadow`;
-   ingest does not call it yet. This is verified by deterministic engine tests only, not
+   (only under `AdmissionMode::QualityGate`) are promoted when a later `remember` call
+   independently restates them (shadow corroboration). This is verified by deterministic engine tests only, not
    by any real-agent run. On the Step 8d held-out run both `trial_cap=1` conditions scored
    2/16 in sessions 1 and 2, the lowest of the seven conditions (exploratory; see
    [Evidence so far](#evidence-so-far)).
@@ -597,6 +609,13 @@ Model `gemini-3.5-flash-lite`, temperature 0, 12 unseen task families x 12 sessi
    neutral; there is no automated test with a real NLI model; the MCP server uses one
    session id per process, so a memory can be reinforced at most once per server process; some
    source comments contain mojibake.
+8. **Text containing a tagged code fence can be stored incomplete (present up to and including
+   `0.2.0`).** A fence with a language tag sends the *whole* input, surrounding prose included, to
+   syntax-tree chunking. In a direct run of `src/chunker.rs` from `v0.2.0`, a one-line lesson
+   followed by a short fenced function lost the lesson sentence (Python, Rust, JavaScript and
+   TypeScript examples), and an oversized Rust function kept only inner statements. No error is
+   reported. Until this is fixed, store lessons without a language tag on the fence; a bare
+   fence uses the prose chunker, which keeps the words but collapses line breaks.
 
 ## Tests and CI
 

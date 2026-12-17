@@ -27,6 +27,8 @@ Memoire is structured as four clean layers with no circular dependencies:
  │  aware splitter    │      │  all-MiniLM-L6-V2           │
  │  → Vec<String>     │      │  ONNX Runtime (local)       │
  │                    │      │  → Vec<Vec<f32>> (384-dim)  │
+ │                    │      │  one default session per    │
+ │                    │      │  process                    │
  └────────────────────┘      └─────────────────────────────┘
                                           │
                                           ▼
@@ -36,6 +38,7 @@ Memoire is structured as four clean layers with no circular dependencies:
                              │                             │
                              │  rusqlite (bundled SQLite)  │
                              │  r2d2 SQLite pool           │
+                             │  data_version monitor       │
                              │  RwLock<StoreInner> cache   │
                              │  Cosine / HNSW search       │
                              │  MMR reranking              │
@@ -48,6 +51,9 @@ Memoire is structured as four clean layers with no circular dependencies:
 
  HTTP API server (src/bin/memoire_server.rs) is a separate binary
  that wraps the library behind Axum endpoints on port 6779.
+
+ PyO3 bindings (src/py_ffi.rs) back the memoire_engine package; the
+ framework adapters and the MCP server are Python built on top of it.
 ```
 
 ---
@@ -58,52 +64,51 @@ Memoire is structured as four clean layers with no circular dependencies:
 content (String)
     │
     ▼
-Chunker::chunk(content, config)
-    │   Mode::Auto: detect code fences → pick strategy
+chunker::chunk_text(content, config)
+    │   Mode::Auto: tagged code fence → syntax-tree chunking of the whole input,
+    │               otherwise prose (see "Chunking Strategy")
     │   Mode::Prose: sliding window (128 words, 20-word overlap)
-    │   Mode::Code(lang): split at fn/class/impl/struct/enum boundaries
+    │   Mode::Code(lang): syntax-tree chunking
     │
     ▼
-Vec<String>  (one per chunk)
+EmbedProvider::embed(chunks)
+    │   Default: fastembed / ONNX Runtime on CPU, 384-dimensional,
+    │   mean pooling + L2 normalisation (done by fastembed)
     │
     ▼
-Embedder::embed(chunks)
-    │   ONNX Runtime inference (CPU)
-    │   all-MiniLM-L6-v2 → 384-dimensional float vectors
-    │   Mean pooling + L2 normalisation (done by fastembed)
+For each chunk:
+    Store::fingerprint_exists          cached pre-check; skip a known duplicate
+    Store::corroborate_shadow          QualityGate only (may promote and return early)
+    Store::max_similarity              novelty (stored, weighs 0)
+    build_quality_meta, admission, optional IngestionOracle
+    Store::insert_with_quality_if_new  BEGIN IMMEDIATE; re-checks the fingerprint in the
+    │                                  same transaction, so a concurrent thread or process
+    │                                  cannot store the same chunk twice
+    │                                  (LE f32 BLOB, trust starts at 0.5, last_used_at = now)
+    Store::resolve_contradictions_for_id
     │
     ▼
-Vec<Vec<f32>>  (one 384-dim vector per chunk)
-    │
-    ▼
-Store::insert_with_quality(chunk_text, embedding, scoring_config)
-    │   Serialises f32 slice to LE bytes (BLOB column)
-    |   Computes quality features (actionability, consequence, reusability scored; novelty, evidence recorded only)
-    |   Trust starts at the neutral prior 0.5 (not derived from the quality score)
-    │   Sets last_used_at = now()
-    │   Writes to memories table in WAL-mode SQLite (CHECK constraints enforced)
-    │
-    ▼
-Vec<i64>  (inserted row ids)
+Vec<i64>  (ids of the rows that now represent the chunks)
 ```
 
 ## Data Flow — `recall(query, top_k)`
 
 ```
 query (String)
-    │
+    │   Returns early, without embedding, if the namespace has no non-archived rows
     ▼
-Embedder::embed_one(query)
+EmbedProvider::embed_one(query)
     │   Same ONNX model, same normalisation
     │
     ▼
 Vec<f32>  (384-dim query vector)
     │
     ▼
-Store::search(query_vec, top_k)
-    │   Path selected by store size vs. hnsw_threshold (default 500):
-    │     < threshold → linear cosine scan (exact, O(n))
-    │     ≥ threshold → HNSW ANN index (approximate, O(log n))
+Store::search(query_vec, top_k, include_hidden)
+    │   First checks for external writes (see "Thread Safety and Cross-Process Coherence")
+    │   Rows with feedback are always scanned exactly. Unverified rows:
+    │     cache size < hnsw_threshold (default 500) → linear cosine scan
+    │     cache size ≥ hnsw_threshold               → HNSW ANN index (approximate)
     |   Rank by score = 0.75*cosine + 0.20*trust + 0.05*recency_bonus
     |   Rows: store_state IN ('active','trial') and archived = 0;
     |   include_hidden=true additionally admits 'shadow', 'probationary', 'quarantined'
@@ -112,7 +117,7 @@ Store::search(query_vec, top_k)
     |   Trust per hit: (2+s)/(4+s+f), regressed toward 0.5 by days since last feedback
     |   Unverified rows (s+f == 0) are capped at trial_cap per recall
     │   Clamp trust to [0.0, 1.0]
-    │   UPDATE last_used_at = now() for all returned IDs
+    │   UPDATE last_used_at = now() for all returned IDs (a serialized write)
     │   Truncate to top_k
     │
     ▼
@@ -126,7 +131,7 @@ query (String), lambda ∈ [0.0, 1.0]
     │
     ▼
 recall inner pipeline with candidate_k = max(top_k × 3, 20)
-    │   Retrieves a larger candidate set than needed
+    │   Retrieves a larger candidate set than needed (the trial cap still applies)
     │
     ▼
 Store::mmr_rerank(candidates, query_embedding, top_k, lambda)
@@ -238,8 +243,9 @@ in the same immediate transaction as the feedback update:
 |---|---|
 | `trial -> active` | `3s >= 8 + 7f` (trust >= 0.70) |
 | live `-> quarantined` | `2f > 3s + 2` (trust < 0.40) |
-| `shadow` / `probationary -> live` | `Store::promote_shadow` (not yet called by ingest) |
-| `quarantined -> live` | operator `unquarantine`, which clears `failure_count` |
+| `shadow -> live` | ingest-time corroboration (`QualityGate` only), via `Store::promote_shadow` |
+| `probationary -> live` | `Store::promote_shadow` (no automatic caller) |
+| `quarantined -> live` | operator `unquarantine` (Rust, Python, CLI, admin-gated MCP `memoire_unquarantine`), which clears `failure_count` |
 
 Default recall returns at most `ScoringConfig::trial_cap` (default 1) unverified
 (`s + f == 0`) rows; with no feedback history that bounds a default recall to one result.
@@ -284,10 +290,10 @@ re-ingests content as new rows, so imported memories start with no events.
 | Dimensions | 384 |
 | Max tokens | 256 (word-piece) |
 | Model size | ~87 MiB (ONNX format) |
-| Inference | CPU-only, ~50–100ms per batch on a laptop |
+| Inference | CPU-only |
 | License | Apache 2.0 |
 
-The chunker's default chunk size of 128 words (~180 word-piece tokens on average) keeps all chunks comfortably within the 256-token limit.
+The chunker's default chunk size of 128 words (~180 word-piece tokens on average) keeps typical prose chunks within the 256-token limit. Code chunks are not sized by words.
 
 ### Why fastembed?
 
@@ -296,7 +302,24 @@ The chunker's default chunk size of 128 words (~180 word-piece tokens on average
 1. **Zero configuration** — model download, tokenisation, mean pooling, and L2 normalisation are all handled internally.
 2. **Prebuilt ONNX Runtime** — no system ONNX library is required; the `ort` crate downloads and statically links a prebuilt runtime at build time (needs network, or `ORT_LIB_LOCATION`). Do not enable `ort`'s `load-dynamic` or `copy-dylibs` features (see `CHANGELOG.md`). The embedding **model** is downloaded on first use (about 87 MiB); cache directory precedence is `$HF_HOME`, else `$FASTEMBED_CACHE_DIR`, else `./.fastembed_cache` relative to the current working directory.
 3. **Batch inference** — `embed(Vec<String>)` runs the full batch in a single ONNX call.
-4. **Active maintenance** — kept up-to-date with the latest fastembed/ONNX Runtime releases.
+4. **Pinned version** — `fastembed` is pinned to `=5.13.2`; upgrades are deliberate.
+
+### Shared default session
+
+`Memoire::new`, `new_ns`, `in_memory` and `in_memory_ns` use one process-wide ONNX session
+(`embedder::default_embedder_with_generation`). The cache key is `(FASTEMBED_CACHE_DIR, HF_HOME)`;
+if either changes, the next construction loads a new session, and existing handles keep the one
+they hold. The cached session stays loaded until the process exits, even after every handle is
+dropped. Concurrent first callers wait for one load, and a failed load is not cached. The
+process-wide embedder and prototype cache locks recover from poisoning, so a panicking load does
+not block later construction. (`Store` locks do not: a poisoned one returns `LockPoisoned`.)
+
+Scoring prototypes are computed once per session generation and cloned into each handle. A
+neutral fallback after an embedder error is not cached.
+
+`new_with_embedder(Box<dyn EmbedProvider>)` and the `*_with_shared_embedder(Arc<dyn EmbedProvider>)`
+constructors never touch the default cache; the latter let callers share their own provider.
+The optional reranker is not shared by this cache.
 
 ---
 
@@ -306,7 +329,7 @@ Retrieval uses a hybrid path. Below `hnsw_threshold` (configurable via `ScoringC
 default 500 in `quality.rs`), recall performs a linear scan over all stored embeddings.
 Above the threshold, an HNSW approximate nearest neighbor index is used. The HNSW
 index is rebuilt lazily when dirty. The linear scan path is exact; the HNSW path is
-approximate with controllable recall-precision tradeoff.
+approximate; no tuning parameters are exposed (`instant_distance::Builder::default()`).
 
 ### Path selection
 
@@ -319,7 +342,8 @@ For the primary use case — a developer's personal coding history — the memor
 commonly stays below the 500-chunk threshold, giving exact results with no index cost.
 Above 500 chunks, the HNSW index activates automatically. The index is backed by the
 in-memory embedding cache and rebuilt lazily after any insert or archive operation that
-sets the `hnsw_dirty` flag.
+sets the `hnsw_dirty` flag, and after an external write drops the cache. Rows with feedback
+(`s + f >= 1`) are pooled separately and scanned exactly on both paths.
 
 ---
 
@@ -359,38 +383,76 @@ Key properties:
 
 ### Code mode
 
-`ChunkerMode::Code(lang)` splits at structural boundaries instead of word windows:
+`ChunkerMode::Code(lang)` parses the input with tree-sitter (Python, Rust, JavaScript,
+TypeScript) and walks the syntax tree. A node of one of these kinds is kept as a chunk if it is
+at most `chunk_size × 3` bytes (384 by default):
 
-| Language | Boundary node types |
-|---|---|
-| Python | `function_definition`, `class_definition`, `decorated_definition` |
-| Rust | `function_item`, `impl_item`, `struct_item`, `enum_item`, `trait_item` |
-| JavaScript / TypeScript | `function_declaration`, `arrow_function`, `class_declaration`, `method_definition` |
-| Generic | Lines matching `^def `, `^class `, `^fn `, `^pub fn `, `^impl `, `^struct `, `^enum `, `^trait ` |
+`function_definition`, `class_definition`, `decorated_definition`, `function_item`, `impl_item`,
+`struct_item`, `enum_item`, `trait_item`, `mod_item`, `function_declaration`,
+`class_declaration`, `export_statement`, `arrow_function`, `lexical_declaration`,
+`variable_declaration`, `variable_declarator`, `expression_statement`.
 
-Chunks exceeding `chunk_size × 3` characters fall back to the sliding window on that node's text only.
+Larger or other nodes are walked child by child. A regex chunker on declaration prefixes is used
+only if the parser cannot be set up or the walk yields nothing, and for unsupported languages and
+`wasm32`.
+
+**Known defect (present up to and including `0.2.0`): code mode can silently drop input.** A leaf
+node that is small and not in the list above is not emitted, so signatures, names, conditions,
+`return` lines and surrounding prose can be lost.
 
 ### Auto mode (default)
 
-`ChunkerMode::Auto` inspects the text for triple-backtick fences:
-- ` ```python` / ` ```rust` / ` ```js` / ` ```ts` → corresponding `CodeLanguage`
-- ` ``` ` without a language tag → `CodeLanguage::Generic`
-- No fences → `ChunkerMode::Prose` (byte-for-byte identical to explicit Prose mode)
+`ChunkerMode::Auto` looks for a line that opens a triple-backtick fence with a tag:
+
+- `python` / `py`, `rust` / `rs`, `javascript` / `js`, `typescript` / `ts` / `tsx` → that language
+- any other tag → `CodeLanguage::Generic` (regex chunker)
+- no fence, or only bare fences → `ChunkerMode::Prose` (identical to explicit Prose mode)
+
+When a tag is found, the **whole input**, including the fences and any prose around them, goes to
+code mode, so the defect above applies to that prose too.
 
 ---
 
-## Thread Safety
+## Thread Safety and Cross-Process Coherence
 
-The `Store` uses an `r2d2_sqlite` connection pool for SQLite access and a
-`RwLock<StoreInner>` for in-memory search state:
+`Store` holds an `r2d2_sqlite` pool (at most 20 connections, `min_idle(Some(0))`, so they are
+opened only on demand), a `RwLock<StoreInner>` for the in-memory caches (embeddings, hidden and
+verified ids, fingerprints, HNSW index), and, for file databases, one dedicated **monitor
+connection** behind a mutex.
 
-- **Read operations** (`recall`, `recall_mmr`, `count`, `export_namespace`) draw their own SQLite connections from the pool. Hot recall paths use shared read locks for the embedding/HNSW cache, so concurrent recalls do not serialize on one `rusqlite::Connection`.
-- **Write operations** (`remember`, `reinforce_if_used`, `penalize_if_used`, `forget`, `clear`, `import_namespace`) also draw pooled connections. Operations that mutate the in-memory cache acquire an exclusive write lock for that cache update.
+**Reads** of SQLite use pooled connections; cache scans take a shared read lock.
 
-The `Embedder` is always behind `Arc<Mutex<...>>` — embedding inference requires exclusive access regardless of read/write context.
+**Writes** on file databases go through the monitor connection while holding its mutex, so one
+handle's writes are serialized:
+
+- `with_write_connection` runs the write, then patches the caches under the same lock, in commit
+  order. If another connection committed around the write, or the write failed, the caches are
+  dropped instead and reloaded lazily.
+- `with_metadata_write_connection` is the same for writes nothing cached depends on
+  (`last_used_at`).
+- `resolve_contradictions_for_id` is the exception: it scans and writes on a pooled connection
+  (individual statements, not one transaction) while holding the cache write lock, then
+  re-baselines the monitor and drops the caches if it changed anything.
+
+**External writes.** `Store` reads `PRAGMA data_version` on the monitor connection before an
+operation that relies on cached or stored state, and again around its own writes. SQLite changes
+that value when *another* connection commits (another process, another handle in this process, or
+raw SQL). On a change, the handle drops all its caches and reloads them on demand. This is what lets a long-lived handle see other processes' writes. It is deliberately
+coarse: any commit counts, including one in another namespace or a `last_used_at` update made by
+another handle's recall, so handles that share a busy file reload often. No benchmark of that
+cost is recorded.
+
+`:memory:` stores have a single pooled connection and no monitor, since no other connection can
+see the database.
+
+**Embedding** is serialized by a mutex inside the embedder. Handles that share the default session
+therefore also share that lock.
+
+**Python.** `PyMemoire` wraps `Arc<Mutex<Memoire>>`. Calls on one instance run one at a time, with
+the GIL released (`Python::allow_threads`) while the engine works.
 
 ```rust
-// Concurrent reads are safe with Arc<Memoire> after P1.1
+// A Memoire can be shared between threads with Arc
 let m = Arc::new(Memoire::new("agent.db")?);
 
 let m1 = Arc::clone(&m);
@@ -398,10 +460,9 @@ let m2 = Arc::clone(&m);
 
 std::thread::spawn(move || { let _ = m1.recall("query", 5); });
 std::thread::spawn(move || { let _ = m2.recall("other", 5); });
-// Both recalls proceed concurrently
 ```
 
-SQLite's WAL mode allows one writer and multiple readers to proceed concurrently at the database level. In-memory stores use a single pooled connection because SQLite `:memory:` databases are connection-local.
+SQLite's WAL mode allows one writer and multiple readers to proceed concurrently at the database level.
 
 ---
 
@@ -428,6 +489,8 @@ memoire_forget()                → no heap allocation returned
 memoire_reinforce_if_used()     → no heap allocation returned
 memoire_penalize_if_used()      → no heap allocation returned
 memoire_resolve_contradictions()→ no heap allocation returned
+memoire_count()                 → no heap allocation returned
+memoire_clear()                 → no heap allocation returned
 memoire_free_string()           → transfers string back to Rust for deallocation
 ```
 
@@ -450,7 +513,7 @@ GET  /info       ?db=...&ns=...
 GET  /export     ?db=...&ns=...
 ```
 
-The server keeps an `Arc<Mutex<HashMap<(PathBuf, String), Arc<Memoire>>>>` cache keyed by (canonical database path, namespace), bounded to 16 open instances, so each pair has one long-lived instance and no per-request model load.
+The server keeps an `Arc<Mutex<HashMap<(PathBuf, String), Arc<Memoire>>>>` cache keyed by (canonical database path, namespace), bounded to 16 open instances, so each pair has one long-lived instance and no per-request model load. The instances share the default embedding session.
 
 Default port: `6779`. Override with `MEMOIRE_SERVER_PORT`.
 
@@ -472,6 +535,25 @@ The MCP server instance cache key is `(db_path, namespace)` — different namesp
 
 ---
 
+## Python Adapters and MCP Server
+
+**Adapters** (`memoire_engine.adapters`). `MemoireRetriever` (LangChain) and `MemoireIndex`
+(LlamaIndex) each open one handle on first use and reuse it from any number of threads. A changed
+`db_path` or `namespace` opens the new handle and retires the old one, which is closed by the last
+call still using it. `close()` or a `with` block releases the handle without waiting for running
+calls; a later call reopens it. Garbage collection also closes it, and a copied adapter gets its
+own handle. On Windows, close before deleting or moving the database file.
+
+**MCP server** (`mcp-server/memoire_mcp/server.py`). It caches one `Memoire` per
+`(db_path, namespace)` for the life of the process, with a per-key lock; all of them share the
+default embedding session. Blocking engine calls run on worker threads. It lists 14 standard
+tools, plus `memoire_clear`, `memoire_import` and `memoire_unquarantine` when
+`MEMOIRE_ENABLE_ADMIN_TOOLS` is set. `memoire_unquarantine` restores one quarantined memory and
+clears its failure count; it does not create a missing database. Restoring the loser of a
+contradiction leaves both memories live.
+
+---
+
 ## NLI Contradiction Detection (P3.3)
 
 `resolve_contradictions_for_id` (`src/store.rs`) is called after every `remember()` for each new chunk. When `ScoringConfig::contradiction_mode` is `Nli` (default), candidates are compared with `NliChecker` (`src/quality.rs`) against existing `trial`/`active`/`shadow`, non-archived rows in the same namespace.
@@ -481,12 +563,12 @@ Pairs with cosine similarity below `nli_cosine_threshold` (default 0.80) are tre
 
 ### Step 2 — Classification
 - **ONNX NLI model supplied** (`Memoire::with_nli_model(path)` → `OnnxNliChecker`, labels read from the model's `config.json` `id2label`): its label is **authoritative**.
-- **No ONNX model, or ONNX inference returned an error**: lexical fallback (`NliChecker::lexical_label`). `detect_polarity()` classifies each text as `Affirmative`, `Negative` or `Neutral` with a small keyword lexicon; only `Affirmative`/`Negative` pairs can be labelled `Contradiction`, and only when `negation_asymmetry(a, b)` is at least 1, i.e. some negation term appears in exactly one of the texts. Opposing polarity without that asymmetry is `Neutral`. Polarity and asymmetry share one negation lexicon (`NEGATIVE_TERMS`, plus `not` / `no` for asymmetry only). Matching is on whitespace-delimited tokens, so a term followed by punctuation is not matched.
+- **No ONNX model, or ONNX inference returned an error**: lexical fallback (`NliChecker::lexical_label`). `detect_polarity()` classifies each text as `Affirmative`, `Negative` or `Neutral` with a small keyword lexicon; only `Affirmative`/`Negative` pairs can be labelled `Contradiction`, and only when `negation_asymmetry(a, b)` is at least 1, i.e. some negation term appears in exactly one of the texts. Opposing polarity without that asymmetry is `Neutral`. Polarity and asymmetry share one negation lexicon (`NEGATIVE_TERMS`, plus `not` / `no` for asymmetry only). Matching is on whole tokens after lowercasing and trimming punctuation from each token, so `disabled.` matches.
 
 Known gap: `resolve_contradictions_for_id` returns early when the **new** memory's polarity is `Neutral`, so an ONNX model never sees such pairs. There is no automated test that runs a real MNLI model.
 
 ### Resolution
-`quality::should_supersede(incoming_gravity, existing_gravity, incoming_is_newer)`: the side with the larger `compute_gravity_radius` (posterior trust, `reinforcement_count`, age) wins, and a tie goes to the newer memory. Ingest importance plays no part: it is a weighted centroid cosine that rarely exceeds 0.5, so the earlier rule (`importance_base > 0.50 + 0.40 x gravity`) made every newcomer lose, even against an incumbent with no evidence. The loser is hidden in one of two ways, chosen by `NliChecker::check_with_source`: a verdict from an installed ONNX model (`NliSource::Onnx`) **archives** it (`archived = 1`, `superseded_by` set to the winner's id, removed from the in-memory embedding cache; maintenance deletes archived rows after seven days); a verdict from the lexical fallback (`NliSource::Lexical`) or from the `Legacy` polarity gate only **quarantines** it (`store_state = 'quarantined'`, cache entry marked hidden, still stored, recoverable with `unquarantine`), so no heuristic path destroys a memory.
+`quality::should_supersede(incoming_gravity, existing_gravity, incoming_is_newer)`: the side with the larger `compute_gravity_radius` (posterior trust, `reinforcement_count`, age) wins, and a tie goes to the newer memory. Ingest importance plays no part: it is a weighted centroid cosine that rarely exceeds 0.5, so the earlier rule (`importance_base > 0.50 + 0.40 x gravity`) made every newcomer lose, even against an incumbent with no evidence. The loser is hidden in one of two ways, chosen by `NliChecker::check_with_source`: a verdict from an installed ONNX model (`NliSource::Onnx`) **archives** it (`archived = 1`, `superseded_by` set to the winner's id, removed from the in-memory embedding cache; maintenance deletes archived rows after seven days); a verdict from the lexical fallback (`NliSource::Lexical`) or from the `Legacy` polarity gate only **quarantines** it (`store_state = 'quarantined'`, cache entry marked hidden, still stored, recoverable with `unquarantine`), so contradiction resolution itself never deletes a memory on a heuristic verdict. (The maintenance pruning rule below does not look at `store_state` and can later delete such a row.)
 
 `ScoringConfig::contradiction_mode` selects `Nli` (default), `Legacy` (cosine + stored polarity only) or `Off` (this step is skipped entirely).
 
@@ -494,7 +576,7 @@ Known gap: `resolve_contradictions_for_id` returns early when the **new** memory
 
 ## Export / Import (P3.2)
 
-`export_namespace()` serialises all non-archived memories in the current namespace to a JSON snapshot:
+`export_namespace()` serialises all non-archived, non-quarantined memories in the current namespace to a JSON snapshot:
 
 ```json
 {
@@ -521,7 +603,7 @@ On `wasm32-unknown-unknown`, the following modules are excluded via `#[cfg(not(t
 - `py_ffi` (PyO3)
 - The `Memoire` struct and all its methods
 
-The `quality` and `chunker` modules compile for `wasm32`. On wasm32 the `tree-sitter` AST chunking is not built (`cfg(not(target_arch = "wasm32"))`), so `chunk_code_ast` falls back to the regex-based code chunker there. This target is **postponed**: `quality::now_ts()` calls `SystemTime::now()`, which compiles on `wasm32-unknown-unknown` but is expected to panic at runtime, and CI does not check this target. WASM re-exports available:
+The `quality` and `chunker` modules compile for `wasm32`. On wasm32 the `tree-sitter` AST chunking is not built (`cfg(not(target_arch = "wasm32"))`), so `chunk_code_ast` falls back to the regex-based code chunker there. This target is **postponed**: `quality::now_ts()` calls `SystemTime::now()`, which compiles on `wasm32-unknown-unknown` but is expected to panic at runtime. CI only compile-checks this target. WASM re-exports available:
 
 ```rust
 pub use quality::{NliChecker, NliLabel, ScoringConfig, detect_polarity, cosine_similarity};
@@ -537,7 +619,9 @@ cargo build --target wasm32-unknown-unknown --no-default-features --features was
 ## Background Maintenance Scheduler (Component 6)
 
 Memoire includes an asynchronous background maintenance scheduler that cleans up and handles other routine tasks. It does not rebuild the HNSW index itself: `maintenance_pass` archives superseded rows and deletes aged ones, and removing a row from the embedding cache sets `hnsw_dirty`, so the index is rebuilt lazily by the next HNSW-backed search.
+- **Opt-in**: nothing runs unless the caller starts it (Rust or Python `start_background_maintenance`) or calls `maintenance_pass()` from Rust. The MCP server does not.
 - **Scheduler Actions**: Runs `Store::maintenance_pass()` automatically.
+- **What it deletes**, in this namespace: archived rows more than 7 days after *creation*; and rows more than 30 days old with `reinforcement_count = 0` and `importance_base < 0.12`. The second rule does not check `store_state` or `failure_count`, so it includes quarantined rows.
 - **Triggers**: Supports both time-based (e.g. run every `interval_secs` seconds) and count-based triggers (e.g. run when insertion counter reaches `threshold` inserts).
 - **Wiring**: `Memoire::start_background_maintenance` starts the watchers in `src/background.rs`: the interval scheduler (`spawn_maintenance_scheduler`), the insert-count watcher (`spawn_count_watcher`) and a reinforcement watcher that triggers `recompute_prototypes` every 100 reinforcements. It uses the ambient Tokio runtime if one exists, otherwise a private one-worker runtime. `Drop for Memoire` aborts every watcher handle and shuts down the owned runtime if there is one.
 
@@ -546,7 +630,7 @@ Memoire includes an asynchronous background maintenance scheduler that cleans up
 ## Prototype Recomputation (Component 7)
 
 - **Purpose**: Over time, as embedding models evolve or are fine-tuned, the original scoring prototype centroids can drift.
-- **Action**: `recompute_prototypes()` re-embeds the 15 fixed prototype sentences (covering consequence, actionability, and reusability dimensions) using the current embedder. This updates the centroids stored in `self.prototypes` in-place, keeping quality scoring aligned with the latest embedding space. The exemplar list deliberately avoids benchmark-task rules (the former "Always use Decimal ..." exemplar was replaced); some exemplars still touch payments, hashing, parameterized queries and input validation, so any evaluation task in those domains should report its cosine to the exemplars.
+- **Action**: `recompute_prototypes()` re-embeds the 15 fixed prototype sentences (covering consequence, actionability, and reusability dimensions) using the current embedder. This updates only this handle's `prototypes` in place (other handles keep their own copy), keeping quality scoring aligned with the handle's embedding space. The exemplar list deliberately avoids benchmark-task rules (the former "Always use Decimal ..." exemplar was replaced); some exemplars still touch payments, hashing, parameterized queries and input validation, so any evaluation task in those domains should report its cosine to the exemplars.
 
 ---
 
@@ -555,10 +639,10 @@ Memoire includes an asynchronous background maintenance scheduler that cleans up
 - **Method**: `recall_explained(query, top_k)` returns a list of `RecallAttribution` structs.
 - **Fields**:
   - `memory`: The retrieved memory chunk.
-  - `semantic_score`: Cosine similarity of the query and memory.
+  - `semantic_score`: The memory's composite ranking `score` (`0.75*cosine + 0.20*trust + 0.05*recency_bonus`), not the raw cosine.
   - `trust`: Decayed Beta-posterior trust.
   - `uncertainty`: The memory's uncertainty rating.
-  - `effective_weight`: Final weighted scoring used for search ranking.
-  - `rank_score`: Ensemble score combining `0.65 * score + 0.25 * trust + 0.10 * effective_weight`.
+  - `effective_weight`: Weight derived from importance, age and reinforcement count; not part of search ranking.
+  - `rank_score`: `0.65 * score + 0.25 * trust + 0.10 * effective_weight`, clamped to `[0, 1]`. Reported only; results are not reordered by it.
   - `reasons`: Human-readable tags describing why the memory was retrieved/ranked this way (e.g., "high semantic relevance", "hint-level trust", "high uncertainty").
 
