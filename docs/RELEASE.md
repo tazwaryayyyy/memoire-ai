@@ -1,9 +1,9 @@
 # Release Guide
 
 This guide covers technical GitHub releases, manually gated PyPI Trusted Publishing in CI, and
-the manual publishing steps for crates.io and the Official MCP Registry. `0.1.0`, `0.1.1` and
-`0.1.2` are already published (see [Published Releases](#published-releases)); registries never accept the
-same version twice, so any fix needs a new version.
+the manual publishing steps for crates.io and the Official MCP Registry. `0.1.0`, `0.1.1`,
+`0.1.2` and `0.2.0` are already published (see [Published Releases](#published-releases)); registries
+never accept the same version twice, so any fix needs a new version.
 
 ## Release Contract
 
@@ -21,21 +21,30 @@ sdist, so every other platform builds it from a source checkout with a Rust tool
 The C library (`libmemoire.so` / `libmemoire.dylib` / `memoire.dll`) is still built
 for the C FFI and attached to GitHub Releases separately.
 
-## Next Release: `0.2.0` (In This Tree, Not Published)
-
-The versions in this tree are `0.2.0`. Nothing numbered `0.2.0` is recorded as published; the
-latest release below is `0.1.2`. Before tagging `v0.2.0`:
-
-- Push the Step 12 evidence that README and `CHANGELOG.md` cite: tag `prereg-step12-llm` (commit
-  `cf747df`), the raw results, and the report, including the model, commit and run fingerprint.
-- Run `cargo test --locked` and all three Python suites with the real embedding model, then
-  `memoire-mcp --warmup`, on a machine other than a CI runner.
-- Run the Release workflow by `workflow_dispatch` on the release branch.
-
-After publishing, add the entry under Published Releases and update the "latest release" wording
-in `README.md` and `SECURITY.md`.
-
 ## Published Releases
+
+`0.2.0` (alpha): tag `v0.2.0` (commit `eb81e18`), published `2026-12-14` from
+`https://github.com/tazwaryayyyy/memoire-ai`.
+
+- PyPI `memoire-engine` `0.2.0`: three `cp310-abi3` wheels (`manylinux_2_28_x86_64`,
+  `macosx_11_0_arm64`, `win_amd64`) and no sdist. Import name `memoire_engine`. Published via
+  GitHub Actions PyPI Trusted Publishing (OIDC + PEP 740 provenance).
+- PyPI `memoire-mcp` `0.2.0`: wheel and sdist; requires `memoire-engine>=0.2.0,<0.3.0`,
+  `mcp[cli]>=1.30.0,<2`, `pydantic>=2,<3`, and `anyio>=4,<5`. Published via GitHub Actions
+  PyPI Trusted Publishing (OIDC + PEP 740 provenance); verified in a clean room with
+  `uvx --refresh memoire-mcp==0.2.0 --warmup` (`1.9s`, `0` bytes on stdout).
+- crates.io `memoire-engine` `0.2.0` (library name `memoire`); verified in a clean room with
+  `cargo add memoire-engine@0.2.0 && cargo check`. The `docs.rs` `0.2.0` build passed (`31s`).
+- Official MCP Registry `io.github.tazwaryayyyy/memoire-mcp` `0.2.0`: verified live alongside
+  `0.1.0`, `0.1.1` and `0.1.2`.
+- GitHub Release `v0.2.0 (alpha)`, published as `Latest`, with `SHA256SUMS.txt`, three native
+  platform zips (`memoire-linux-x86_64-v0.2.0.zip`, `memoire-macos-v0.2.0.zip`,
+  `memoire-windows-x86_64-v0.2.0.zip`), the three `memoire-engine` wheels, and the `memoire-mcp`
+  wheel and sdist.
+- Step 12 evidence cited by this release: tag `prereg-step12-llm` (commit `cf747df`), the
+  protocol and the aggregate report `eval/reports/step12_test_gemini_report.json` are in the
+  repository. Raw LLM transcripts (`eval/results/` is gitignored) are not, and the committed report
+  records no model, commit or run fingerprint.
 
 `0.1.2`: tag `v0.1.2` (commit `0e21794`), published `2026-12-04` from
 `https://github.com/tazwaryayyyy/memoire-ai`.

@@ -5,9 +5,9 @@ All notable changes to Memoire will be documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/).
 
-> **Release status:** `0.1.2` (alpha) is the latest published release (2026-12-04; see
-> `docs/RELEASE.md`, Published Releases). `0.2.0` is the version in this tree and is **not
-> published**. The `[0.2.0] — Unreleased` section holds the entries that landed after the `v0.1.2`
+> **Release status:** `0.2.0` (alpha) is the latest published release (2026-12-14, tag `v0.2.0`,
+> commit `eb81e18`; see `docs/RELEASE.md`, Published Releases, for provenance). The
+> `[0.2.0]` section holds the entries that landed after the `v0.1.2`
 > tag, `[0.1.2]` those after the `v0.1.1` tag, and `[0.1.1]` those after the `v0.1.0` tag (see
 > README Known Limitation 5 for how the published `0.1.0` artifacts differ from each other). The
 > pre-publication milestones at the bottom (including an older one also numbered `0.2.0`, and a
@@ -15,7 +15,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [0.2.0] — Unreleased
+## [Unreleased]
+
+## [0.2.0] — 2026-12-14
 
 ### Upgrade notes (behaviour changes)
 - **Default constructors share one embedding model per process**, and keep it loaded until the
