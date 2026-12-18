@@ -11,9 +11,11 @@ MCP stdio server for Memoire. Python package: `memoire_mcp`. Console script:
 uvx memoire-mcp          # or: pip install memoire-mcp
 ```
 
-This README describes `0.2.0`, which is published on PyPI. `memoire-mcp` `0.2.0` adds the
-admin-gated `memoire_unquarantine` tool and depends on `memoire-engine>=0.2.0,<0.3.0` (import name
-`memoire_engine`), which has prebuilt wheels only for Linux `x86_64` (`manylinux_2_28`), macOS
+This README describes `0.2.1`. If PyPI does not list `0.2.1` yet, it is unreleased: the commands
+above install `0.2.0` (`memoire-engine>=0.2.0,<0.3.0`), and you need a source checkout (below) for
+`0.2.1`. `memoire-mcp` `0.2.1` adds no tools (the admin-gated `memoire_unquarantine` arrived in
+`0.2.0`) and depends on `memoire-engine>=0.2.1,<0.3.0` (import name `memoire_engine`), which has
+prebuilt wheels only for Linux `x86_64` (`manylinux_2_28`), macOS
 `arm64` and Windows `x86_64` and no sdist, so installing `memoire-mcp` fails on other platforms
 unless you build from source (below). The unrelated PyPI project `memoire` must never be installed
 in its place.
@@ -118,7 +120,7 @@ Put this in `~/.cursor/mcp.json` (all projects) or `<project>/.cursor/mcp.json`:
 
 The old `python /path/to/mcp-server/server.py` invocation no longer exists. `uvx memoire-mcp`
 also works: the maintainer ran `uvx memoire-mcp==0.1.0` end to end by hand (remember, recall and
-feedback across sessions). That run was on `0.1.0` and has not been repeated for `0.1.1`, `0.1.2` or `0.2.0`
+feedback across sessions). That run was on `0.1.0` and has not been repeated for `0.1.1`, `0.1.2`, `0.2.0` or `0.2.1`
 (for `0.2.0`, only `uvx --refresh memoire-mcp==0.2.0 --warmup` was verified). It is
 not part of CI, and the client configuration blocks above have not been tested with `uvx`.
 

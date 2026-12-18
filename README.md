@@ -5,8 +5,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Build](https://github.com/tazwaryayyyy/memoire-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/tazwaryayyyy/memoire-ai/actions)
 
-> **Status: alpha. `0.2.0` is published** on [PyPI (`memoire-engine` / `memoire-mcp`)](https://pypi.org/project/memoire-mcp/), [crates.io (`memoire-engine`)](https://crates.io/crates/memoire-engine), and the [Official MCP Registry](https://registry.modelcontextprotocol.io/)
-> ([what changed](CHANGELOG.md)).
+> **Status: alpha. This source tree is `0.2.1`.** `0.2.0` is published on [PyPI (`memoire-engine` / `memoire-mcp`)](https://pypi.org/project/memoire-mcp/), [crates.io (`memoire-engine`)](https://crates.io/crates/memoire-engine), and the [Official MCP Registry](https://registry.modelcontextprotocol.io/).
+> Until those registries list `0.2.1`, it is unreleased and the install commands below give you
+> `0.2.0` ([what changed](CHANGELOG.md)).
 > Prebuilt Python wheels cover Linux `x86_64` (`manylinux_2_28`), macOS `arm64`, and
 > Windows `x86_64` only. The unrelated PyPI project `memoire` is a different package; do not
 > install it expecting this one.
@@ -344,8 +345,9 @@ Run after each `remember()` for each new chunk, against live `trial`/`active` an
    `superseded_by` set; maintenance deletes archived rows after seven days). A lexical-only
    or `Legacy` verdict **quarantines** it instead: hidden from default recall, not
    deleted by this step, restored with `unquarantine` (CLI: `memoire-cli unquarantine <ID>`; MCP:
-   `memoire_unquarantine`, admin-gated). Opt-in maintenance can still prune some quarantined
-   rows (see [Architecture](docs/ARCHITECTURE.md#background-maintenance-scheduler-component-6)). Restoring the loser does not resolve the
+   `memoire_unquarantine`, admin-gated). Opt-in maintenance (`maintenance_pass`) leaves
+   quarantined rows alone in the `0.2.1` tree; in `0.2.0` and earlier its 30-day low-importance
+   rule could delete them (see [Architecture](docs/ARCHITECTURE.md#background-maintenance-scheduler-component-6)). Restoring the loser does not resolve the
    contradiction: **both memories are then live**, until you `forget` one or a later check
    hides one again.
 
@@ -558,7 +560,8 @@ Model `gemini-3.5-flash-lite`, temperature 0, 12 unseen task families x 12 sessi
   tended to flag the valid replacement rather than the stale note (trust-authority bias), so
   nothing is hidden or demoted on a model's say-so.
 - **`0.2.0` keeps `P_base` (no discounting) as the only behaviour, with no flag for the other
-  rule, and makes no default accuracy claim.**
+  rule, and makes no default accuracy claim.** The `0.2.1` tree changes no retrieval or trust
+  default and makes no accuracy claim either.
 
 ## Known Limitations
 
@@ -617,9 +620,10 @@ Model `gemini-3.5-flash-lite`, temperature 0, 12 unseen task families x 12 sessi
    a function larger than `chunk_size * 3` bytes is split at nested definitions and then by line
    rather than truncated. Only the fence lines are left out, unless the info string holds more
    than a language tag (for example a file name), in which case it is kept. What remains:
-   - **Affects `0.2.0`.** `0.2.0` and earlier drop prose around a tagged fence, and can drop
-     imports and the start or end of a large function. The fix is on `main` but not in a published
-     release; until then, store lessons without a language tag on the fence.
+   - **Affects `0.2.0` and earlier; fixed in `0.2.1`.** `0.2.0` and earlier drop prose around a
+     tagged fence, and can drop imports and the start or end of a large function. The fix is in
+     the `0.2.1` tree, which is not published yet; on `0.2.0`, store lessons without a language
+     tag on the fence.
    - **One note becomes several rows.** A lesson and its example are stored, ranked and
      reinforced separately, and with the default trial cap a recall returns at most one of them
      until it is verified.
