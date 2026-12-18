@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "memoire-mcp"
-version = "0.2.0"
+version = "0.2.1"
 description = "MCP Server for the Memoire semantic memory engine"
 readme = "README.md"
 license = "MIT"
@@ -25,7 +25,9 @@ dependencies = [
     # The server keeps one long-lived handle per (database, namespace). 0.2.0 is the first engine
     # where those handles share one embedding model and see writes committed by other processes
     # in their warm caches. (Releasing the GIL, which the async tools need, dates from 0.1.2.)
-    "memoire-engine>=0.2.0,<0.3.0",
+    # 0.2.1 adds SQLite busy-retry hardening, lossless mixed prose + code chunking, and keeps
+    # quarantined memories out of maintenance pruning.
+    "memoire-engine>=0.2.1,<0.3.0",
 ]
 
 [project.optional-dependencies]

@@ -6,8 +6,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/).
 
 > **Release status:** `0.2.0` (alpha) is the latest published release (2026-12-14, tag `v0.2.0`,
-> commit `eb81e18`; see `docs/RELEASE.md`, Published Releases, for provenance). The
-> `[0.2.0]` section holds the entries that landed after the `v0.1.2`
+> commit `eb81e18`; see `docs/RELEASE.md`, Published Releases, for provenance). `0.2.1` is the
+> version in this tree and is **not published**. The `[0.2.1] — Unreleased` section holds the
+> entries that landed after the `v0.2.0` tag, `[0.2.0]` those after the `v0.1.2`
 > tag, `[0.1.2]` those after the `v0.1.1` tag, and `[0.1.1]` those after the `v0.1.0` tag (see
 > README Known Limitation 5 for how the published `0.1.0` artifacts differ from each other). The
 > pre-publication milestones at the bottom (including an older one also numbered `0.2.0`, and a
@@ -16,6 +17,64 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ---
 
 ## [Unreleased]
+
+## [0.2.1] — Unreleased
+
+Everything below landed on `main` after the `v0.2.0` tag (`eb81e18`). Nothing numbered `0.2.1`
+is published yet.
+
+### Upgrade notes (behaviour changes)
+- **`memoire-mcp` requires `memoire-engine>=0.2.1,<0.3.0`** (was `>=0.2.0,<0.3.0`).
+- **Text with a fenced code block is stored as several memories, and keeps its prose.** The same
+  input produces different rows than in `0.2.0`. Rows stored by earlier versions are not
+  rewritten.
+- **A write that meets a locked database waits longer before it fails**: up to three attempts of
+  15 s each (about 45 s plus short pauses), where `0.2.0` made one attempt of 5 s.
+
+### Fixed
+- **Mixed prose and fenced code was stored incomplete** (`src/chunker.rs`; README Known
+  Limitation 8). In `0.2.0` and earlier, a fence with a language tag sent the whole input to
+  syntax-tree chunking, which dropped the surrounding prose and any code that was not a selected
+  node kind. `ChunkerMode::Auto` now cuts the input at triple-backtick fences: text outside a
+  fence is chunked as prose, each fence body as code, in input order. `ChunkerMode::Code`
+  partitions the source by byte range, so every byte of the input lands in some chunk; an
+  oversized function is split at nested definitions and then by line instead of truncated. The
+  syntax-tree path is native-only; on `wasm32` fence bodies use the regex chunker. Tests: unit
+  tests in `src/chunker.rs` (round-trip losslessness among them) and
+  `test_remember_recall_keeps_prose_around_a_code_fence` in `tests/integration_test.rs`
+  (`remember` and `recall` on a file store, across a reopen).
+- **`SQLITE_BUSY` ("database is locked") under write contention** (`src/store.rs`): file-backed
+  pool and monitor connections now use `PRAGMA busy_timeout=15000` (was `5000`), and
+  `with_write_connection` retries a write that fails with `SQLITE_BUSY` and left no transaction
+  open, up to three attempts, pausing 50 ms doubling plus jitter in between. Other errors are
+  not retried. Three tests cover the retry, the attempt limit and the no-retry case. Whether
+  this clears the `DatabaseBusy` failure seen on a Windows CI runner is confirmed only by a green
+  three-OS CI run on this tree.
+- **Maintenance no longer deletes quarantined memories** (`src/store.rs`):
+  `Store::maintenance_pass()` skips `store_state = 'quarantined'` in its 30-day rule (live rows
+  with `reinforcement_count = 0` and `importance_base < 0.12`). Quarantine is what a heuristic
+  contradiction verdict produces, and `unquarantine` recovers such a row, so pruning could turn a
+  recoverable memory into a lost one. The 7-day cleanup of archived rows is unchanged, and rows
+  in other states are pruned as before. Maintenance remains opt-in. Test:
+  `maintenance_pass_spares_quarantined_rows_and_they_stay_recoverable`.
+
+### Changed
+- **Bug report template** (`.github/ISSUE_TEMPLATE/bug_report.yml`): asks for the Memoire
+  version, the exact install or launch command, the MCP client, the `HF_HOME` and
+  `FASTEMBED_CACHE_DIR` values the client passes to the server, the result of
+  `memoire-mcp --warmup`, steps, expected and actual behaviour and redacted logs, and requires a
+  confirmation that nothing private is attached.
+- `mcp-server/pyproject.toml`: `memoire-engine>=0.2.1,<0.3.0`.
+
+### Release preparation
+- Versions: `Cargo.toml`, both `pyproject.toml` files, `memoire_engine.__version__` and both
+  version fields of `mcp-server/server.json` are `0.2.1`. In `Cargo.lock` and
+  `mcp-server/uv.lock` only this project's own versions changed.
+- Not changed since `v0.2.0`: the C ABI (`include/memoire.h`, `src/ffi.rs`), the Python binding
+  (`src/py_ffi.rs`), the SQLite `user_version` (4) and `migrations/`, third-party dependencies,
+  the release workflows, `eval/`, and retrieval and trust defaults (no discounting,
+  `trial_cap=1`, same thresholds). No public Rust item signature changed. No accuracy
+  improvement is claimed for `0.2.1`.
 
 ## [0.2.0] — 2026-12-14
 

@@ -99,6 +99,25 @@ Known, immutable provenance differences in `0.1.0`:
 
 Never move or delete a published tag, and never reuse a published version number.
 
+## Next Release: `0.2.1` (In This Tree, Not Published)
+
+The versions in this tree are `0.2.1`. Nothing numbered `0.2.1` is recorded as published; the
+latest release above is `0.2.0`. Before tagging `v0.2.1`:
+
+- CI is green on all three operating systems for the exact commit to be tagged. In particular,
+  `store::tests::external_commits_during_concurrent_use_never_duplicate_results` previously failed
+  on a Windows runner with `DatabaseBusy`; the busy-timeout and retry change is only confirmed by
+  a passing Windows run.
+- Run `cargo test --locked` and the three Python suites with the real embedding model, then
+  `memoire-mcp --warmup`, on a machine other than a CI runner.
+- Run the Release workflow by `workflow_dispatch` on the release branch.
+
+After publishing, add the entry under Published Releases, date the `[0.2.1]` section of
+`CHANGELOG.md`, and update the "latest release" wording in `README.md`, `SECURITY.md`,
+`bindings/python/README.md` and `mcp-server/README.md`. Verify one real MCP client end to end
+(`remember`, `recall`, restart the client, `recall`) on the published packages; a clean-room
+`--warmup` does not exercise a client.
+
 ## Tag Release
 
 1. Update versions in:
@@ -181,7 +200,7 @@ Order matters because each later step checks or depends on the earlier one:
    (OIDC + PEP 740 provenance attestations) and waits for
    `https://pypi.org/pypi/memoire-engine/<version>/json` to return HTTP 200; once approved,
    `publish-pypi-mcp` then publishes the `memoire-mcp` wheel and sdist (which depend on the
-   `memoire-engine` range in `mcp-server/pyproject.toml`, currently `>=0.2.0,<0.3.0`, and require
+   `memoire-engine` range in `mcp-server/pyproject.toml`, currently `>=0.2.1,<0.3.0` in this tree, and require
    `mcp-name: io.github.tazwaryayyyy/memoire-mcp` in the README).
 2. **crates.io (manual)**: publish `memoire-engine` (`cargo publish --dry-run --locked` first,
    then `cargo publish --locked`).

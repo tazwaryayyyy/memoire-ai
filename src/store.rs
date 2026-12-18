@@ -2196,6 +2196,13 @@ impl Store {
 
     /// Archive superseded rows and prune stale ones. Strictly scoped to
     /// `self.namespace`: another namespace sharing the same SQLite file is never touched.
+    ///
+    /// Two rules delete rows: archived rows more than 7 days after creation, and live,
+    /// unsuperseded rows more than 30 days old with `reinforcement_count = 0` and
+    /// `importance_base < 0.12`. The second rule skips `store_state = 'quarantined'`: a
+    /// quarantined row is hidden but recoverable with [`Self::unquarantine`], and
+    /// quarantine is also what a heuristic contradiction verdict produces, so pruning
+    /// must not turn a recoverable row into a lost one.
     pub fn maintenance_pass(&self) -> Result<()> {
         self.refresh_external_state()?;
         let ns = self.namespace.as_str();
@@ -2222,6 +2229,7 @@ impl Store {
                          SELECT id, fingerprint FROM memories
                          WHERE namespace = ?1
                            AND archived = 0
+                           AND store_state != 'quarantined'
                            AND superseded_by IS NULL
                            AND reinforcement_count = 0
                            AND importance_base < 0.12
@@ -2862,6 +2870,98 @@ mod tests {
         assert_eq!(b.all().unwrap()[0].content, "tenant b stale note");
         assert!(!a.fingerprint_exists(&meta_a.fingerprint).unwrap());
         assert!(b.fingerprint_exists(&meta_b.fingerprint).unwrap());
+    }
+
+    #[test]
+    fn maintenance_pass_spares_quarantined_rows_and_they_stay_recoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quarantine_prune.db");
+        let store = Store::open_ns(path.to_str().unwrap(), "default").unwrap();
+
+        // Same age, importance and (lack of) reinforcement: only `store_state` differs.
+        let quarantined_meta = QualityMeta::default_active("quarantined stale note");
+        let trial_meta = QualityMeta::default_active("trial stale note");
+        let quarantined = store
+            .insert_with_quality(
+                "quarantined stale note",
+                &[1.0_f32, 0.0, 0.0],
+                &quarantined_meta,
+            )
+            .unwrap();
+        let trial = store
+            .insert_with_quality("trial stale note", &[0.0_f32, 1.0, 0.0], &trial_meta)
+            .unwrap();
+        // Two failures and no success quarantine a row (`2f > 3s + 2`); they do not
+        // reinforce it.
+        store.penalize_if_used(&[quarantined], 1.0).unwrap();
+        store.penalize_if_used(&[quarantined], 1.0).unwrap();
+        assert_eq!(state_of(&store, quarantined), "quarantined");
+        assert_eq!(state_of(&store, trial), "trial");
+
+        store
+            .pool
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE memories SET importance_base = 0.05, created_at = created_at - 40 * 86400",
+                [],
+            )
+            .unwrap();
+        let (reinforcements, importance, age_days): (i64, f64, i64) = store
+            .pool
+            .get()
+            .unwrap()
+            .query_row(
+                "SELECT reinforcement_count, importance_base,
+                        (strftime('%s', 'now') - created_at) / 86400
+                 FROM memories WHERE id = ?1",
+                params![quarantined],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            reinforcements, 0,
+            "the quarantined row must be unreinforced"
+        );
+        assert!(importance < 0.12, "importance_base is {importance}");
+        assert!(age_days > 30, "age is {age_days} days");
+
+        store.maintenance_pass().unwrap();
+
+        let exists = |id: i64| -> bool {
+            let conn = store.pool.get().unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                == 1
+        };
+        assert!(!exists(trial), "the stale trial row must still be pruned");
+        assert!(!store.fingerprint_exists(&trial_meta.fingerprint).unwrap());
+        assert!(
+            exists(quarantined),
+            "maintenance must not delete a quarantined row"
+        );
+        assert!(store
+            .fingerprint_exists(&quarantined_meta.fingerprint)
+            .unwrap());
+        assert_eq!(state_of(&store, quarantined), "quarantined");
+
+        // Still hidden from default recall, still visible to the operator view.
+        assert!(store.search(&[1.0, 0.0, 0.0], 3, false).unwrap().is_empty());
+        let hidden_view = store.search(&[1.0, 0.0, 0.0], 3, true).unwrap();
+        assert_eq!(hidden_view.len(), 1);
+        assert_eq!(hidden_view[0].id, quarantined);
+        assert_eq!(hidden_view[0].state, "quarantined");
+
+        // And recoverable.
+        assert!(store.unquarantine(quarantined).unwrap());
+        assert_eq!(state_of(&store, quarantined), "trial");
+        let restored = store.search(&[1.0, 0.0, 0.0], 3, false).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, quarantined);
     }
 
     #[test]
