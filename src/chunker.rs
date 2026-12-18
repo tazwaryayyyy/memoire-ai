@@ -27,8 +27,9 @@ pub enum ChunkerMode {
     Prose,
     /// Code-aware chunking for a specific language.
     Code(CodeLanguage),
-    /// Auto-detect: use code chunking when triple-backtick fences are present,
-    /// otherwise fall back to Prose. Backward compatible default.
+    /// Auto-detect (default): split the input at triple-backtick fences, chunk text
+    /// outside them as Prose and the body of each fence as code. Input without a
+    /// fence is chunked exactly like Prose.
     Auto,
 }
 
@@ -187,104 +188,191 @@ fn chunk_code_regex(text: &str, lang: &CodeLanguage, config: &ChunkerConfig) -> 
     result
 }
 
+/// Declarations that get a chunk of their own.
 #[cfg(not(target_arch = "wasm32"))]
-fn node_text(node: tree_sitter::Node<'_>, source: &str) -> Option<String> {
-    let span = node.byte_range();
-    source.get(span.start..span.end).map(str::to_string)
+const DEFINITION_KINDS: &[&str] = &[
+    "function_definition",
+    "class_definition",
+    "decorated_definition",
+    "function_item",
+    "impl_item",
+    "struct_item",
+    "enum_item",
+    "trait_item",
+    "mod_item",
+    "function_declaration",
+    "class_declaration",
+    "method_definition",
+];
+
+/// Statements that also get a chunk of their own, but only at the top level. Inside an
+/// oversized definition they are packed by line instead.
+#[cfg(not(target_arch = "wasm32"))]
+const TOP_LEVEL_KINDS: &[&str] = &[
+    "export_statement",
+    "arrow_function",
+    "lexical_declaration",
+    "variable_declaration",
+    "variable_declarator",
+    "expression_statement",
+];
+
+/// Nodes that belong to the declaration that immediately follows them.
+#[cfg(not(target_arch = "wasm32"))]
+const LEADING_KINDS: &[&str] = &[
+    "comment",
+    "line_comment",
+    "block_comment",
+    "attribute_item",
+    "decorator",
+];
+
+/// Wrappers that must not be separated from the declaration they wrap.
+#[cfg(not(target_arch = "wasm32"))]
+const WRAPPER_KINDS: &[&str] = &["export_statement", "decorated_definition"];
+
+/// Start of the line holding `pos` if only whitespace precedes `pos` on it, else `pos`.
+/// Keeps a definition's indentation with the definition.
+#[cfg(not(target_arch = "wasm32"))]
+fn line_start(source: &str, pos: usize) -> usize {
+    let start = source[..pos].rfind('\n').map_or(0, |i| i + 1);
+    if source[start..pos].trim().is_empty() {
+        start
+    } else {
+        pos
+    }
 }
 
+/// Byte offsets at which the source is cut so that declarations become separate
+/// chunks. Only offsets are produced: every byte between two cuts is kept, whatever
+/// kind of node (or parse error, or gap) it belongs to.
 #[cfg(not(target_arch = "wasm32"))]
-fn collect_ast_chunks(
-    node: tree_sitter::Node<'_>,
-    source: &str,
-    chunk_size: usize,
-    current: &mut Vec<String>,
-) {
-    let text = match node_text(node, source) {
-        Some(text) => text,
-        None => return,
-    };
-
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-
-    let node_kind = node.kind();
-    let is_boundary_node = matches!(
-        node_kind,
-        "function_definition"
-            | "class_definition"
-            | "decorated_definition"
-            | "function_item"
-            | "impl_item"
-            | "struct_item"
-            | "enum_item"
-            | "trait_item"
-            | "mod_item"
-            | "function_declaration"
-            | "class_declaration"
-            | "export_statement"
-            | "arrow_function"
-            | "lexical_declaration"
-            | "variable_declaration"
-            | "variable_declarator"
-            | "expression_statement"
-    );
-
-    if is_boundary_node {
-        let normalized = trimmed.to_string();
-        if normalized.len() <= chunk_size * 3 {
-            current.push(normalized);
-            return;
-        }
-    }
-
-    let child_count = node.child_count();
-    if child_count == 0 {
-        if trimmed.len() > chunk_size * 3 {
-            for line in trimmed.lines() {
-                let line_trim = line.trim();
-                if !line_trim.is_empty() {
-                    current.push(line_trim.to_string());
-                }
+fn ast_cuts(root: tree_sitter::Node<'_>, source: &str, max_len: usize) -> Vec<usize> {
+    let mut cuts = vec![0, source.len()];
+    // Explicit stack: the depth of the tree is input-controlled.
+    let mut stack = vec![(root, true)];
+    while let Some((node, top_level)) = stack.pop() {
+        let wrapper = WRAPPER_KINDS.contains(&node.kind());
+        let mut leading: Option<usize> = None;
+        let mut previous_end = node.start_byte();
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        for (i, child) in children.iter().enumerate() {
+            let kind = child.kind();
+            let gap = source.get(previous_end..child.start_byte()).unwrap_or("");
+            if gap.matches('\n').count() > 1 {
+                leading = None; // a blank line detaches a comment from what follows
             }
-        } else if is_boundary_node {
-            current.push(trimmed.to_string());
-        }
-        return;
-    }
+            // Some grammars include the newline in a comment node.
+            let text = source.get(child.byte_range()).unwrap_or("");
+            previous_end = child.start_byte() + text.trim_end().len();
 
-    for child in node.children(&mut node.walk()) {
-        collect_ast_chunks(child, source, chunk_size, current);
+            if LEADING_KINDS.contains(&kind) {
+                leading.get_or_insert(child.start_byte());
+                continue;
+            }
+            let attached = leading.take().unwrap_or(child.start_byte());
+            let is_unit =
+                DEFINITION_KINDS.contains(&kind) || (top_level && TOP_LEVEL_KINDS.contains(&kind));
+            if is_unit && !wrapper {
+                cuts.push(line_start(source, attached));
+                // A comment trailing on the same line stays with this unit.
+                let end = children
+                    .get(i + 1)
+                    .filter(|next| {
+                        next.kind().ends_with("comment")
+                            && next.start_position().row == child.end_position().row
+                    })
+                    .map_or(child.end_byte(), |next| next.end_byte());
+                cuts.push(end);
+            }
+            if child.end_byte() - child.start_byte() > max_len {
+                stack.push((*child, false));
+            }
+        }
     }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
 }
 
-/// Returns chunks split at AST-meaningful boundaries.
+/// Split one segment into pieces of at most `max_len` bytes: whole lines where they
+/// fit, otherwise at whitespace, otherwise at a character boundary. Nothing is dropped
+/// except the whitespace at the split points.
+#[cfg(not(target_arch = "wasm32"))]
+fn pack_lines<'a>(segment: &'a str, max_len: usize, out: &mut Vec<&'a str>) {
+    let mut rest = segment;
+    while rest.len() > max_len {
+        let mut limit = max_len;
+        while !rest.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        if limit == 0 {
+            limit = rest.chars().next().map_or(rest.len(), char::len_utf8);
+        }
+        let window = &rest[..limit];
+        let has_text = |&i: &usize| !window[..i].trim().is_empty();
+        let split = window
+            .rfind('\n')
+            .filter(has_text)
+            .or_else(|| window.rfind(char::is_whitespace).filter(has_text))
+            .unwrap_or(limit);
+        out.push(&rest[..split]);
+        rest = &rest[split..];
+    }
+    out.push(rest);
+}
+
+/// Turn contiguous pieces into chunks. A piece that is only punctuation (a closing
+/// brace) joins the chunk before it, and a lone block header (`impl Foo {`,
+/// `class Foo:`) joins the chunk after it, so neither becomes a memory by itself.
+#[cfg(not(target_arch = "wasm32"))]
+fn assemble_chunks(pieces: &[&str]) -> Vec<String> {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut carried = String::new();
+    for piece in pieces {
+        // Drop leading blank lines and trailing whitespace; keep indentation.
+        let indent_at = piece.len() - piece.trim_start().len();
+        let from = piece[..indent_at].rfind('\n').map_or(0, |i| i + 1);
+        let body = piece[from..].trim_end();
+        if body.is_empty() {
+            continue;
+        }
+        let mut text = std::mem::take(&mut carried);
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(body);
+
+        if !text.contains('\n') && (text.ends_with('{') || text.ends_with(':')) {
+            carried = text;
+        } else if !text.chars().any(char::is_alphanumeric) {
+            match chunks.last_mut() {
+                Some(last) => {
+                    last.push('\n');
+                    last.push_str(&text);
+                }
+                None => carried = text,
+            }
+        } else {
+            chunks.push(text);
+        }
+    }
+    if !carried.is_empty() {
+        chunks.push(carried);
+    }
+    chunks
+}
+
+/// Returns chunks split at AST-meaningful boundaries. The chunks are consecutive
+/// slices that together cover the whole source, so imports, comments, type aliases,
+/// syntax errors and oversized functions are all retained. A definition longer than
+/// `chunk_size * 3` bytes is split at nested definitions, then by line.
 /// Falls back to the regex-based code chunker if tree-sitter parsing fails.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn chunk_code_ast(source: &str, lang: &str, chunk_size: usize) -> Vec<String> {
-    let mut parser = tree_sitter::Parser::new();
-    let language = match lang {
-        "python" | "py" => tree_sitter_python::LANGUAGE.into(),
-        "rust" | "rs" => tree_sitter_rust::LANGUAGE.into(),
-        "javascript" | "js" => tree_sitter_javascript::LANGUAGE.into(),
-        "typescript" | "ts" | "tsx" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        _ => {
-            return chunk_code_regex(
-                source,
-                &CodeLanguage::Generic,
-                &ChunkerConfig {
-                    chunk_size,
-                    overlap: 0,
-                    mode: ChunkerMode::Prose,
-                },
-            )
-        }
-    };
-
-    if parser.set_language(&language).is_err() {
-        return chunk_code_regex(
+    let fallback = || {
+        chunk_code_regex(
             source,
             &CodeLanguage::Generic,
             &ChunkerConfig {
@@ -292,47 +380,30 @@ pub fn chunk_code_ast(source: &str, lang: &str, chunk_size: usize) -> Vec<String
                 overlap: 0,
                 mode: ChunkerMode::Prose,
             },
-        );
+        )
+    };
+    let mut parser = tree_sitter::Parser::new();
+    let language = match lang {
+        "python" | "py" => tree_sitter_python::LANGUAGE.into(),
+        "rust" | "rs" => tree_sitter_rust::LANGUAGE.into(),
+        "javascript" | "js" => tree_sitter_javascript::LANGUAGE.into(),
+        "typescript" | "ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        _ => return fallback(),
+    };
+    if parser.set_language(&language).is_err() {
+        return fallback();
     }
-
-    let tree = match parser.parse(source, None) {
-        Some(tree) => tree,
-        None => {
-            return chunk_code_regex(
-                source,
-                &CodeLanguage::Generic,
-                &ChunkerConfig {
-                    chunk_size,
-                    overlap: 0,
-                    mode: ChunkerMode::Prose,
-                },
-            );
-        }
+    let Some(tree) = parser.parse(source, None) else {
+        return fallback();
     };
 
-    let mut chunks = Vec::new();
-    let root = tree.root_node();
-    for child in root.children(&mut root.walk()) {
-        collect_ast_chunks(child, source, chunk_size, &mut chunks);
+    let max_len = chunk_size.saturating_mul(3).max(1);
+    let mut pieces = Vec::new();
+    for span in ast_cuts(tree.root_node(), source, max_len).windows(2) {
+        pack_lines(&source[span[0]..span[1]], max_len, &mut pieces);
     }
-
-    if chunks.is_empty() {
-        if source.trim().is_empty() {
-            vec![]
-        } else {
-            chunk_code_regex(
-                source,
-                &CodeLanguage::Generic,
-                &ChunkerConfig {
-                    chunk_size,
-                    overlap: 0,
-                    mode: ChunkerMode::Prose,
-                },
-            )
-        }
-    } else {
-        chunks
-    }
+    assemble_chunks(&pieces)
 }
 
 /// wasm32 build: tree-sitter (C parsers) is unavailable, so always use the
@@ -378,19 +449,127 @@ fn sliding_window(text: &str, config: &ChunkerConfig) -> Vec<String> {
     chunks
 }
 
+/// One ordered piece of an `Auto` input.
+#[derive(Debug, PartialEq)]
+enum Span<'a> {
+    Prose(&'a str),
+    /// Body of a fence; `info` is what followed the opening backticks.
+    Code {
+        info: &'a str,
+        body: &'a str,
+    },
+}
+
+/// `(backtick count, info string)` if `line` opens a fence.
+fn fence_open(line: &str) -> Option<(usize, &str)> {
+    let line = line.trim();
+    let ticks = line.len() - line.trim_start_matches('`').len();
+    let info = line[ticks..].trim();
+    // A backtick later in the line means inline code, not a fence.
+    (ticks >= 3 && !info.contains('`')).then_some((ticks, info))
+}
+
+fn fence_closes(line: &str, ticks: usize) -> bool {
+    let line = line.trim();
+    line.len() >= ticks && line.bytes().all(|b| b == b'`')
+}
+
+/// Split `text` into prose and fenced code, in order. Only the fence lines themselves
+/// are left out. A fence that is never closed runs to the end of the input; if it has
+/// no info string it is more likely a stray marker, so it stays prose.
+fn split_fences(text: &str) -> Vec<Span<'_>> {
+    let mut spans = Vec::new();
+    let mut prose_start = 0;
+    // (backticks, info, offset of the opening line, offset of the body)
+    let mut open: Option<(usize, &str, usize, usize)> = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let next = offset + line.len();
+        match open {
+            None => {
+                if let Some((ticks, info)) = fence_open(line) {
+                    open = Some((ticks, info, offset, next));
+                }
+            }
+            Some((ticks, info, opened_at, body_start)) => {
+                if fence_closes(line, ticks) {
+                    spans.push(Span::Prose(&text[prose_start..opened_at]));
+                    spans.push(Span::Code {
+                        info,
+                        body: &text[body_start..offset],
+                    });
+                    prose_start = next;
+                    open = None;
+                }
+            }
+        }
+        offset = next;
+    }
+    match open {
+        Some((_, info, opened_at, body_start)) if !info.is_empty() => {
+            spans.push(Span::Prose(&text[prose_start..opened_at]));
+            spans.push(Span::Code {
+                info,
+                body: &text[body_start..],
+            });
+        }
+        _ => spans.push(Span::Prose(&text[prose_start..])),
+    }
+    spans
+}
+
+/// Grammar name for a fence info string such as `python` or `rust,no_run`.
+fn fence_language(info: &str) -> &'static str {
+    let tag = info
+        .trim_start_matches(['{', '.'])
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | '}' | ':'))
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match tag.as_str() {
+        "python" | "py" | "python3" => "python",
+        "rust" | "rs" => "rust",
+        "javascript" | "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "typescript" | "ts" => "typescript",
+        "tsx" => "tsx",
+        _ => "generic",
+    }
+}
+
+fn chunk_auto(text: &str, config: &ChunkerConfig) -> Vec<String> {
+    let mut chunks = Vec::new();
+    for span in split_fences(text) {
+        match span {
+            Span::Prose(prose) => chunks.extend(sliding_window(prose, config)),
+            Span::Code { info, body } => {
+                let mut code = chunk_code_ast(body, fence_language(info), config.chunk_size);
+                // A bare language tag is markup. Anything longer (a title, a file
+                // name, text typed after the backticks) is content and is kept.
+                if info.split_whitespace().nth(1).is_some() || info.contains(',') {
+                    match code.first_mut() {
+                        Some(first) => *first = format!("{info}\n{first}"),
+                        None => code.push(info.to_string()),
+                    }
+                }
+                chunks.extend(code);
+            }
+        }
+    }
+    chunks
+}
+
 /// Chunk `text` according to `config.mode`.
 ///
-/// - `Prose`: original sliding-window behavior, byte-for-byte identical to pre-change.
-/// - `Code(lang)`: code-aware chunking for `lang`.
-/// - `Auto`: detect language from triple-backtick fences; fall back to Prose if none.
+/// - `Prose`: original sliding-window behavior.
+/// - `Code(lang)`: code-aware chunking of the whole input for `lang`.
+/// - `Auto`: prose outside triple-backtick fences, code chunking inside each fence,
+///   in input order. Fences with an unsupported or missing language use the regex
+///   code chunker.
 pub fn chunk_text(text: &str, config: &ChunkerConfig) -> Vec<String> {
     match &config.mode {
         ChunkerMode::Prose => sliding_window(text, config),
         ChunkerMode::Code(lang) => chunk_code_ast(text, lang.as_lang_name(), config.chunk_size),
-        ChunkerMode::Auto => match detect_language(text) {
-            Some(lang) => chunk_code_ast(text, lang.as_lang_name(), config.chunk_size),
-            None => sliding_window(text, config),
-        },
+        ChunkerMode::Auto => chunk_auto(text, config),
     }
 }
 
@@ -493,5 +672,240 @@ mod tests {
     fn test_chunk_code_ast_falls_back_for_unsupported_language() {
         let chunks = chunk_code_ast("fn alpha() {\n  let x = 1;\n}\n", "unknown", 64);
         assert!(!chunks.is_empty());
+    }
+
+    fn auto(text: &str) -> Vec<String> {
+        chunk_text(text, &ChunkerConfig::default())
+    }
+
+    /// Every whitespace-separated token of `input`, other than fence lines, must occur
+    /// in the chunks, in the original order.
+    fn assert_lossless(input: &str, chunks: &[String]) {
+        let joined = chunks.join("\n");
+        let mut rest = joined.as_str();
+        for line in input.lines() {
+            if line.trim_start().starts_with("```") {
+                continue;
+            }
+            for token in line.split_whitespace() {
+                let at = rest
+                    .find(token)
+                    .unwrap_or_else(|| panic!("lost {token:?} from {line:?}\n{chunks:#?}"));
+                rest = &rest[at + token.len()..];
+            }
+        }
+    }
+
+    fn chunk_with<'a>(chunks: &'a [String], needle: &str) -> &'a str {
+        chunks
+            .iter()
+            .find(|c| c.contains(needle))
+            .unwrap_or_else(|| panic!("no chunk contains {needle:?}: {chunks:#?}"))
+    }
+
+    #[test]
+    fn auto_keeps_python_and_the_prose_around_it_in_order() {
+        let text = "Retry only idempotent requests.\n\n```python\nimport time\nfrom x import y\n\n# backoff helper\ndef retry(f):\n    return f()\n\nTIMEOUT = 5\n```\nNever retry a POST blindly.";
+        let chunks = auto(text);
+        assert_lossless(text, &chunks);
+        assert_eq!(chunks[0], "Retry only idempotent requests.");
+        assert_eq!(chunks.last().unwrap(), "Never retry a POST blindly.");
+        assert!(chunk_with(&chunks, "def retry").starts_with("# backoff helper\ndef retry"));
+        assert!(!chunks.iter().any(|c| c.contains("```")));
+    }
+
+    #[test]
+    fn auto_keeps_rust_use_type_attributes_and_comments() {
+        let text = "Lesson first.\n```rust\n//! module docs\nuse std::fmt;\ntype Id = u64;\nconst MAX: u8 = 3;\n\n/// Doc for S.\n#[derive(Debug)]\npub struct S; // trailing note\n\nstatic NAME: &str = \"n\";\n```\n";
+        let chunks = auto(text);
+        assert_lossless(text, &chunks);
+        let item = chunk_with(&chunks, "pub struct S");
+        assert!(
+            item.starts_with("/// Doc for S.\n#[derive(Debug)]"),
+            "{item}"
+        );
+        assert!(item.ends_with("// trailing note"), "{item}");
+    }
+
+    #[test]
+    fn auto_keeps_js_and_ts_non_boundary_nodes() {
+        for text in [
+            "Before.\n```js\nimport a from 'a';\n// why\nif (a) { a(); }\nexport const b = 1;\n```\nAfter.",
+            "Before.\n```ts\nimport type { A } from './a';\ninterface P { id: A }\ntype Q = P | null;\nenum E { X }\nexport class C {}\n```\nAfter.",
+            "Before.\n```tsx\nexport const V = () => <div className=\"x\">hi</div>;\n```\nAfter.",
+        ] {
+            assert_lossless(text, &auto(text));
+        }
+    }
+
+    #[test]
+    fn auto_handles_multiple_fences_of_mixed_languages() {
+        let text = "one\n```python\nx = 1\n```\ntwo\n```rust\nfn f() {}\n```\nthree\n```js\nconst y = 2;\n```\nfour";
+        let chunks = auto(text);
+        assert_eq!(
+            chunks,
+            [
+                "one",
+                "x = 1",
+                "two",
+                "fn f() {}",
+                "three",
+                "const y = 2;",
+                "four"
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_keeps_unsupported_and_untagged_fences() {
+        let text = "Run this:\n```bash\nset -e\n\n  cargo test --locked\n```\nand this:\n```\nSELECT 1;\n```\ndone";
+        let chunks = auto(text);
+        assert_lossless(text, &chunks);
+        // Line structure survives inside a fence.
+        assert!(chunk_with(&chunks, "set -e").contains("set -e\n\n  cargo test"));
+    }
+
+    #[test]
+    fn auto_keeps_info_strings_that_carry_text() {
+        let chunks = auto("```python title=billing/retry.py\nx = 1\n```");
+        assert!(chunks[0].contains("billing/retry.py"), "{chunks:?}");
+        let chunks = auto("```Remember to rotate the key\n```");
+        assert_eq!(chunks, ["Remember to rotate the key"]);
+    }
+
+    #[test]
+    fn auto_loses_nothing_with_empty_or_unclosed_fences() {
+        assert_eq!(auto("before\n```python\n```\nafter"), ["before", "after"]);
+        assert!(auto("```\n```").is_empty());
+        for text in [
+            "lesson\n```python\ndef f():\n    return 1",
+            "lesson\n```rust\nfn f( {",
+            "a stray marker\n```\nthen an ordinary sentence",
+            "```js\nconst a = 1;\n```\nprose\n```",
+            "```python\nx = 1```\ntrailing prose",
+        ] {
+            assert_lossless(text, &auto(text));
+        }
+    }
+
+    #[test]
+    fn auto_without_a_fence_is_identical_to_prose() {
+        let prose = ChunkerConfig {
+            mode: ChunkerMode::Prose,
+            chunk_size: 8,
+            overlap: 3,
+        };
+        let auto_cfg = ChunkerConfig {
+            mode: ChunkerMode::Auto,
+            ..prose.clone()
+        };
+        for text in [
+            "",
+            "  \n ",
+            "plain words\n\nover   several lines with ``` in the middle of one of them",
+            "```inline code``` starts this line, and def f(): is only mentioned in passing here",
+        ] {
+            assert_eq!(chunk_text(text, &auto_cfg), chunk_text(text, &prose));
+        }
+    }
+
+    /// wasm32 has no tree-sitter: every code span goes through this path.
+    #[test]
+    fn regex_code_chunker_is_lossless() {
+        let cfg = ChunkerConfig {
+            chunk_size: 8,
+            overlap: 0,
+            mode: ChunkerMode::Prose,
+        };
+        let long: String = (0..40).map(|i| format!("    v{i} = {i}\n")).collect();
+        let code = format!(
+            "import os\n# note\nX = 1\n@cached\ndef f():\n{long}    return X\n\nprint(f())\n"
+        );
+        assert_lossless(
+            &code,
+            &chunk_code_regex(&code, &CodeLanguage::Generic, &cfg),
+        );
+    }
+
+    #[test]
+    fn oversized_functions_keep_signature_middle_and_end() {
+        for (lang, open, line, close) in [
+            (
+                "python",
+                "def big_one(a):",
+                "    total_{i} = a + {i}",
+                "    return 'END_MARK'",
+            ),
+            (
+                "rust",
+                "pub fn big_one() {",
+                "    let v{i} = {i};",
+                "    end_mark();\n}",
+            ),
+            (
+                "js",
+                "function big_one() {",
+                "  const v{i} = {i};",
+                "  return 'END_MARK';\n}",
+            ),
+            (
+                "ts",
+                "export function big_one(): string {",
+                "  const v{i}: number = {i};",
+                "  return 'END_MARK';\n}",
+            ),
+        ] {
+            let body: Vec<String> = (0..80)
+                .map(|i| line.replace("{i}", &i.to_string()))
+                .collect();
+            let code = format!("{open}\n{}\n{close}", body.join("\n"));
+            let text = format!("```{lang}\n{code}\n```");
+            let chunks = auto(&text);
+            assert!(chunks.len() > 1, "{lang}");
+            assert_lossless(&text, &chunks);
+            assert!(chunks[0].contains("big_one"), "{lang}: {chunks:#?}");
+            // A lone closing brace is never its own memory.
+            assert!(chunks.iter().all(|c| c.chars().any(char::is_alphanumeric)));
+            assert!(chunks.iter().all(|c| c.len() <= 128 * 3 + 8), "{lang}");
+        }
+    }
+
+    #[test]
+    fn oversized_container_splits_at_its_methods() {
+        let method = |n: u32| {
+            format!(
+                "    /// Method {n}.\n    pub fn m{n}(&self) -> u32 {{\n        // {}\n        {n}\n    }}\n",
+                "padding ".repeat(20)
+            )
+        };
+        let code = format!(
+            "impl Widget {{\n{}\n{}\n{}}}\n",
+            method(1),
+            method(2),
+            method(3)
+        );
+        let chunks = chunk_code_ast(&code, "rust", 128);
+        assert_lossless(&code, &chunks);
+        assert_eq!(chunks.len(), 3, "{chunks:#?}");
+        assert!(chunks[0].starts_with("impl Widget {\n    /// Method 1."));
+        assert!(chunks[1].starts_with("    /// Method 2."), "{chunks:#?}");
+        assert!(chunks[2].ends_with("}\n}"));
+    }
+
+    #[test]
+    fn unparseable_and_unbreakable_input_is_retained() {
+        for code in [
+            "}}} ??? this is not ( valid rust".to_string(),
+            "x".repeat(2_000),
+            "é".repeat(900),
+            format!("const s = \"{}\";", "word ".repeat(300)),
+        ] {
+            for lang in ["rust", "python", "js"] {
+                let chunks = chunk_code_ast(&code, lang, 64);
+                let strip = |s: &str| s.split_whitespace().collect::<String>();
+                assert_eq!(strip(&chunks.concat()), strip(&code), "{lang}");
+            }
+        }
+        assert!(!chunk_code_ast("é", "rust", 0).is_empty());
     }
 }

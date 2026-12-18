@@ -609,13 +609,25 @@ Model `gemini-3.5-flash-lite`, temperature 0, 12 unseen task families x 12 sessi
    neutral; there is no automated test with a real NLI model; the MCP server uses one
    session id per process, so a memory can be reinforced at most once per server process; some
    source comments contain mojibake.
-8. **Text containing a tagged code fence can be stored incomplete (present up to and including
-   `0.2.0`).** A fence with a language tag sends the *whole* input, surrounding prose included, to
-   syntax-tree chunking. In a direct run of `src/chunker.rs` from `v0.2.0`, a one-line lesson
-   followed by a short fenced function lost the lesson sentence (Python, Rust, JavaScript and
-   TypeScript examples), and an oversized Rust function kept only inner statements. No error is
-   reported. Until this is fixed, store lessons without a language tag on the fence; a bare
-   fence uses the prose chunker, which keeps the words but collapses line breaks.
+8. **Mixed prose and code is split into separate memories.** `ChunkerMode::Auto` (the default)
+   cuts the input at triple-backtick fences. Text outside a fence is chunked as prose; the body
+   of each fence is chunked as code (syntax tree for Python, Rust, JavaScript and TypeScript
+   fences, a regex chunker for other or missing tags and on `wasm32`). Code chunks are consecutive
+   slices of the fence body, so imports, comments, type aliases and unparseable text are kept, and
+   a function larger than `chunk_size * 3` bytes is split at nested definitions and then by line
+   rather than truncated. Only the fence lines are left out, unless the info string holds more
+   than a language tag (for example a file name), in which case it is kept. What remains:
+   - **Affects `0.2.0`.** `0.2.0` and earlier drop prose around a tagged fence, and can drop
+     imports and the start or end of a large function. The fix is on `main` but not in a published
+     release; until then, store lessons without a language tag on the fence.
+   - **One note becomes several rows.** A lesson and its example are stored, ranked and
+     reinforced separately, and with the default trial cap a recall returns at most one of them
+     until it is verified.
+   - **Context is not repeated.** Later pieces of a split function do not carry its signature,
+     and a short prose line such as `Example:` becomes a row of its own.
+   - **Only backtick fences are recognised.** `~~~` fences and indented code blocks are prose, so
+     their line breaks are collapsed (the words are kept). A fence with a tag that is never closed
+     runs to the end of the input; an unclosed fence with no tag stays prose.
 
 ## Tests and CI
 
