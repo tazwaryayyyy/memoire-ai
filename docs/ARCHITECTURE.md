@@ -65,8 +65,8 @@ content (String)
     │
     ▼
 chunker::chunk_text(content, config)
-    │   Mode::Auto: tagged code fence → syntax-tree chunking of the whole input,
-    │               otherwise prose (see "Chunking Strategy")
+    │   Mode::Auto: prose outside ``` fences → sliding window, fence bodies → code
+    │               chunking, in input order (see "Chunking Strategy")
     │   Mode::Prose: sliding window (128 words, 20-word overlap)
     │   Mode::Code(lang): syntax-tree chunking
     │
@@ -384,32 +384,53 @@ Key properties:
 ### Code mode
 
 `ChunkerMode::Code(lang)` parses the input with tree-sitter (Python, Rust, JavaScript,
-TypeScript) and walks the syntax tree. A node of one of these kinds is kept as a chunk if it is
-at most `chunk_size × 3` bytes (384 by default):
+TypeScript) and **partitions the source by byte range**. The tree is used only to choose cut
+points; the chunks are consecutive slices between them, so every byte of the input lands in a
+chunk. No node kind can cause content to be skipped.
 
-`function_definition`, `class_definition`, `decorated_definition`, `function_item`, `impl_item`,
-`struct_item`, `enum_item`, `trait_item`, `mod_item`, `function_declaration`,
-`class_declaration`, `export_statement`, `arrow_function`, `lexical_declaration`,
-`variable_declaration`, `variable_declarator`, `expression_statement`.
+- **Units.** A node of one of these kinds starts a new chunk: `function_definition`,
+  `class_definition`, `decorated_definition`, `function_item`, `impl_item`, `struct_item`,
+  `enum_item`, `trait_item`, `mod_item`, `function_declaration`, `class_declaration`,
+  `method_definition`. At the top level so do `export_statement`, `arrow_function`,
+  `lexical_declaration`, `variable_declaration`, `variable_declarator` and
+  `expression_statement`. A unit takes the comments, attributes and decorators directly above it
+  (no blank line between) and a comment trailing on its last line. `export` and decorator
+  wrappers are not separated from what they wrap.
+- **Everything else** (imports, `use`, `type`, `const`, `interface`, free comments, `ERROR`
+  nodes, text between nodes) stays in the slices between units, so it forms its own chunks.
+- **Oversized nodes.** A node longer than `chunk_size × 3` bytes (384 by default) is searched
+  for nested definitions (for example methods of an `impl` or class), which become units. A slice
+  still over the limit is packed by whole lines, then at whitespace, then at a character
+  boundary. Nothing is truncated, so the start and end of a large function are both kept.
+  Later pieces do not repeat the signature.
+- **Tidying.** Only leading blank lines and trailing whitespace are removed; indentation is
+  kept. A piece with no letters or digits (a closing brace) is appended to the previous chunk,
+  and a one-line block header (`impl Foo {`, `class Foo:`) is prepended to the next.
 
-Larger or other nodes are walked child by child. A regex chunker on declaration prefixes is used
-only if the parser cannot be set up or the walk yields nothing, and for unsupported languages and
-`wasm32`.
-
-**Known defect (present up to and including `0.2.0`): code mode can silently drop input.** A leaf
-node that is small and not in the list above is not emitted, so signatures, names, conditions,
-`return` lines and surrounding prose can be lost.
+If the parser cannot be set up, or the language is unsupported, the regex chunker on declaration
+prefixes is used instead. It is also the only code chunker on `wasm32`. It splits at line
+boundaries and drops nothing.
 
 ### Auto mode (default)
 
-`ChunkerMode::Auto` looks for a line that opens a triple-backtick fence with a tag:
+`ChunkerMode::Auto` splits the input into ordered spans:
 
-- `python` / `py`, `rust` / `rs`, `javascript` / `js`, `typescript` / `ts` / `tsx` → that language
-- any other tag → `CodeLanguage::Generic` (regex chunker)
-- no fence, or only bare fences → `ChunkerMode::Prose` (identical to explicit Prose mode)
+- **Prose span:** text outside any fence goes to the sliding-window chunker.
+- **Code span:** the body of a fence goes to the code chunker. A fence opens on a line that
+  starts with three or more backticks and has no further backtick (so ```` ```inline``` ```` is
+  prose) and closes on a line of at least as many backticks. The language comes from the first
+  word of the info string: `python` / `py`, `rust` / `rs`, `javascript` / `js` / `jsx`,
+  `typescript` / `ts`, `tsx`. Any other or missing tag uses the regex chunker.
+- **Fence lines** are not stored. An info string with more than a bare tag
+  (`python title=db.py`, `rust,no_run`) is kept as the first line of the span's first chunk.
+- **Edge cases:** an empty fence adds nothing; a fence with a tag that is never closed runs to
+  the end of the input; an unclosed fence with no tag is treated as prose, marker line included.
+- **No fence in the input:** the result is identical to `ChunkerMode::Prose`.
 
-When a tag is found, the **whole input**, including the fences and any prose around them, goes to
-code mode, so the defect above applies to that prose too.
+The invariant is that no non-whitespace content other than fence markers is dropped. It is
+covered by unit tests in `src/chunker.rs`, an end-to-end `remember()` / `recall()` test in
+`tests/integration_test.rs`. Because each span is chunked on its own, a note that mixes a lesson and an example is stored as
+several rows (see README Known Limitation 8).
 
 ---
 

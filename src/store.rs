@@ -3,8 +3,11 @@ use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use crate::error::{MemoireError, Result};
 use crate::quality::{
@@ -311,6 +314,29 @@ fn fingerprint_still_live(conn: &Connection, namespace: &str, fp: &str) -> Resul
         params![namespace, fp],
         |r| r.get(0),
     )?)
+}
+
+/// Attempts `with_write_connection` makes before it reports `SQLITE_BUSY`. Each
+/// attempt already waits up to `busy_timeout` inside SQLite.
+const MAX_WRITE_ATTEMPTS: u32 = 3;
+
+/// `SQLITE_BUSY`: another connection holds a lock this one needs.
+fn is_busy(error: &MemoireError) -> bool {
+    matches!(
+        error,
+        MemoireError::Database(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::DatabaseBusy
+    )
+}
+
+/// Pause after failed attempt number `attempt` (1-based): 50 ms doubling, plus up to
+/// as much again of jitter so that competing writers do not retry in step.
+fn busy_backoff(attempt: u32) -> Duration {
+    let base = 50_u64 << (attempt - 1);
+    // `RandomState` is randomly keyed per instance; enough for jitter without a new
+    // dependency.
+    let jitter = RandomState::new().build_hasher().finish() % base;
+    Duration::from_millis(base + jitter)
 }
 
 /// Rebuild the HNSW index from the current in-memory embedding cache.
@@ -625,53 +651,75 @@ impl Store {
     /// An error from `operation` drops them too, so a partly applied write can never
     /// leave the caches describing a state that SQLite does not hold.
     ///
+    /// SQLite's write lock is not fair: a connection sleeping in its busy handler can
+    /// lose the lock to back-to-back writers until `busy_timeout` expires. When
+    /// `operation` fails with `SQLITE_BUSY` and left no transaction open, it is run
+    /// again, up to [`MAX_WRITE_ATTEMPTS`] attempts, with a jittered pause in between.
+    /// The coherence lock is released during the pause, and every attempt re-checks
+    /// `data_version`. No other error is retried. In the worst case a caller therefore
+    /// blocks for `MAX_WRITE_ATTEMPTS * busy_timeout` before it sees the error.
+    ///
     /// `:memory:` stores have no monitor and are never invalidated: their single pooled
     /// connection serializes writers, and `apply` runs before that connection is
-    /// released, again so patches follow commit order. `operation` must be atomic (one
-    /// statement or one transaction), because such a cache is never rebuilt from SQLite.
+    /// released, again so patches follow commit order.
+    ///
+    /// `operation` must be atomic (one statement or one transaction): a retry runs it
+    /// again from the start, and a `:memory:` cache is never rebuilt from SQLite.
     fn with_write_connection<T>(
         &self,
-        operation: impl FnOnce(&mut Connection) -> Result<T>,
+        mut operation: impl FnMut(&mut Connection) -> Result<T>,
         apply: impl FnOnce(&mut StoreInner, &T),
     ) -> Result<T> {
-        let mut guard = self.coherence_lock()?;
-        let coherence = &mut *guard;
-        let Some(monitor) = coherence.monitor.as_mut() else {
-            drop(guard);
-            let mut conn = self.pool.get()?;
-            let value = operation(&mut conn)?;
-            apply(&mut *self.write_lock()?, &value);
-            return Ok(value);
-        };
-        let observed = Self::data_version(monitor)?;
-        if observed != coherence.data_version {
-            coherence.data_version = observed;
-            self.invalidate_cached_state()?;
-        }
-        let result = operation(monitor);
-        let after = match Self::data_version(monitor) {
-            Ok(after) => after,
-            Err(e) => {
-                self.invalidate_cached_state()?;
-                return Err(e);
-            }
-        };
-        coherence.data_version = after;
-        match result {
-            Ok(value) if after == observed => {
+        let mut attempt = 1;
+        loop {
+            let mut guard = self.coherence_lock()?;
+            let coherence = &mut *guard;
+            let Some(monitor) = coherence.monitor.as_mut() else {
+                drop(guard);
+                let mut conn = self.pool.get()?;
+                let value = operation(&mut conn)?;
                 apply(&mut *self.write_lock()?, &value);
-                Ok(value)
-            }
-            Ok(value) => {
-                // An external commit landed while `operation` ran: patching would
-                // mix two snapshots. Drop everything; the next read reloads.
+                return Ok(value);
+            };
+            let observed = Self::data_version(monitor)?;
+            if observed != coherence.data_version {
+                coherence.data_version = observed;
                 self.invalidate_cached_state()?;
-                Ok(value)
             }
-            Err(e) => {
-                self.invalidate_cached_state()?;
-                Err(e)
+            let result = operation(monitor);
+            // Autocommit means no transaction survived the failure, so nothing of this
+            // attempt can still be committed later.
+            let rolled_back = monitor.is_autocommit();
+            let after = match Self::data_version(monitor) {
+                Ok(after) => after,
+                Err(e) => {
+                    self.invalidate_cached_state()?;
+                    return Err(e);
+                }
+            };
+            coherence.data_version = after;
+            match result {
+                Ok(value) if after == observed => {
+                    apply(&mut *self.write_lock()?, &value);
+                    return Ok(value);
+                }
+                Ok(value) => {
+                    // An external commit landed while `operation` ran: patching would
+                    // mix two snapshots. Drop everything; the next read reloads.
+                    self.invalidate_cached_state()?;
+                    return Ok(value);
+                }
+                Err(e) => {
+                    self.invalidate_cached_state()?;
+                    if attempt >= MAX_WRITE_ATTEMPTS || !rolled_back || !is_busy(&e) {
+                        return Err(e);
+                    }
+                    log::debug!("write attempt {attempt} hit SQLITE_BUSY, retrying: {e}");
+                }
             }
+            drop(guard);
+            std::thread::sleep(busy_backoff(attempt));
+            attempt += 1;
         }
     }
 
@@ -679,7 +727,7 @@ impl Store {
     /// self-writes patch nothing. External commits are still detected and invalidate.
     fn with_metadata_write_connection(
         &self,
-        operation: impl FnOnce(&Connection) -> Result<()>,
+        mut operation: impl FnMut(&Connection) -> Result<()>,
     ) -> Result<()> {
         self.with_write_connection(|conn| operation(conn), |_, _| {})
     }
@@ -817,7 +865,7 @@ impl Store {
             // failing at once. `journal_mode=WAL` cannot run inside a transaction, so it
             // stays here rather than in the startup transaction of `init_schema`.
             conn.execute_batch(
-                "PRAGMA busy_timeout=5000;
+                "PRAGMA busy_timeout=15000;
                  PRAGMA journal_mode=WAL;
                  PRAGMA foreign_keys=ON;",
             )
@@ -928,7 +976,7 @@ impl Store {
         Self::init_schema(&conn)?;
         let monitor = Connection::open(path)?;
         monitor.execute_batch(
-            "PRAGMA busy_timeout=5000;
+            "PRAGMA busy_timeout=15000;
              PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON;",
         )?;
@@ -1204,7 +1252,7 @@ impl Store {
                 let mut outcomes = Vec::with_capacity(unique_ids.len());
                 let mut visibility_changes: Vec<(i64, bool)> = Vec::new();
                 let mut penalized_ids: Vec<i64> = Vec::new();
-                for id in unique_ids {
+                for &id in &unique_ids {
                     let row = tx
                         .query_row(
                             "SELECT reinforcement_count, failure_count, store_state
@@ -4977,6 +5025,86 @@ mod tests {
         a.insert_with_quality("same lesson from two writers", &[1.0, 0.0], &meta)
             .unwrap();
         assert_eq!(a.count().unwrap(), 2);
+    }
+
+    /// A file store whose monitor fails at once on a held lock, plus a second
+    /// connection that holds the write lock.
+    fn blocked_store(dir: &std::path::Path) -> (Store, Connection) {
+        let path = dir.join("busy.db");
+        let path = path.to_str().unwrap();
+        let store = Store::open_ns(path, "default").unwrap();
+        store
+            .coherence_lock()
+            .unwrap()
+            .monitor
+            .as_ref()
+            .unwrap()
+            .execute_batch("PRAGMA busy_timeout=0;")
+            .unwrap();
+        let blocker = Connection::open(path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        (store, blocker)
+    }
+
+    fn touch(conn: &mut Connection) -> Result<()> {
+        conn.execute("UPDATE memories SET last_used_at = 1", [])?;
+        Ok(())
+    }
+
+    #[test]
+    fn busy_write_is_retried_once_the_other_writer_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, blocker) = blocked_store(dir.path());
+        let (mut attempts, mut applied) = (0, 0);
+        store
+            .with_write_connection(
+                |conn| {
+                    attempts += 1;
+                    let result = touch(conn);
+                    if attempts == 1 {
+                        assert!(result.as_ref().is_err_and(is_busy), "{result:?}");
+                        blocker.execute_batch("ROLLBACK;").unwrap();
+                    }
+                    result
+                },
+                |_, _| applied += 1,
+            )
+            .unwrap();
+        assert_eq!((attempts, applied), (2, 1));
+    }
+
+    #[test]
+    fn busy_write_gives_up_after_the_attempt_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _blocker) = blocked_store(dir.path());
+        let mut attempts = 0;
+        let result = store.with_write_connection(
+            |conn| {
+                attempts += 1;
+                touch(conn)
+            },
+            |_, _| panic!("a failed write must not patch the caches"),
+        );
+        assert!(result.as_ref().is_err_and(is_busy), "{result:?}");
+        assert_eq!(attempts, MAX_WRITE_ATTEMPTS);
+    }
+
+    #[test]
+    fn non_busy_write_error_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fatal.db");
+        let store = Store::open_ns(path.to_str().unwrap(), "default").unwrap();
+        let mut attempts = 0;
+        let result = store.with_write_connection(
+            |conn| {
+                attempts += 1;
+                conn.execute("UPDATE memories SET no_such_column = 1", [])?;
+                Ok(())
+            },
+            |_, _| {},
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
     }
 
     /// Own `forget`, `clear`, `maintenance_pass` and `update_imported_metadata` run on the

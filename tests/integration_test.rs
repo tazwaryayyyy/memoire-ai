@@ -390,3 +390,46 @@ fn test_recall_explained() {
         "Fixed the database connection pool leak in production"
     );
 }
+
+/// Prose around a tagged code fence used to be discarded by `remember`. Runs with the
+/// default config on a file store, then reopens it.
+#[test]
+fn test_remember_recall_keeps_prose_around_a_code_fence() {
+    const BEFORE: &str = "Never retry a payment POST without an idempotency key.";
+    const AFTER: &str = "The duplicate charge incident came from skipping this.";
+    let content = format!(
+        "{BEFORE}\n\n```python\nimport uuid\n\ndef charge(api, amount):\n    return api.post(amount, key=str(uuid.uuid4()))\n```\n\n{AFTER}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fenced.db");
+    let open = || {
+        Memoire::new_ns_with_embedder(path.to_str().unwrap(), "default", Box::new(TestEmbedder))
+            .unwrap()
+    };
+
+    let mem = open();
+    mem.remember(&content).unwrap();
+    drop(mem);
+    let mem = open();
+
+    let stored: Vec<String> = mem
+        .recall_with_options("payment retry", 20, true)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    for part in [BEFORE, AFTER] {
+        assert!(stored.iter().any(|c| c == part), "{part:?} in {stored:?}");
+    }
+    for part in ["import uuid", "def charge(api, amount):"] {
+        assert!(
+            stored.iter().any(|c| c.contains(part)),
+            "{part:?} in {stored:?}"
+        );
+    }
+
+    // Default view: the trial cap admits one unverified row, and it must be the lesson.
+    let recalled = mem.recall("retry payment idempotency key", 5).unwrap();
+    assert_eq!(recalled.len(), 1, "{recalled:?}");
+    assert_eq!(recalled[0].content, BEFORE);
+}

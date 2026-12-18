@@ -3,6 +3,12 @@ description: Report an install, MCP, Python, or Rust issue
 title: "[bug]: "
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing Memoire. Please fill in as much as you can; version and environment details are usually what make a bug reproducible.
+
+        **Do not paste API keys, tokens, `.db` files, or the contents of your memories.** Replace your user name and home directory in paths and logs (for example `C:\Users\<user>\...` or `/home/<user>/...`). Prefer a small synthetic example over real data.
   - type: dropdown
     id: surface
     attributes:
@@ -16,6 +22,22 @@ body:
     validations:
       required: true
   - type: input
+    id: version
+    attributes:
+      label: Memoire version
+      description: Exact version of each package you use. `pip show memoire-engine memoire-mcp`, or the commit SHA if built from source.
+      placeholder: e.g. memoire-engine 0.2.0, memoire-mcp 0.2.0
+    validations:
+      required: true
+  - type: input
+    id: install_command
+    attributes:
+      label: Exact install / launch command
+      description: The command you ran to install or start Memoire, copied as typed.
+      placeholder: e.g. uvx memoire-mcp==0.2.0
+    validations:
+      required: true
+  - type: input
     id: os_python
     attributes:
       label: OS, architecture, and Python/Rust version
@@ -25,12 +47,73 @@ body:
   - type: input
     id: client
     attributes:
-      label: MCP client (if applicable)
-      placeholder: e.g. Claude Code, Cursor, Claude Desktop, or none (Python/Rust SDK)
-  - type: textarea
-    id: details
+      label: MCP client and version (if applicable)
+      placeholder: e.g. Claude Code 2.x, Cursor 2.x, Claude Desktop 1.x, or none (Python/Rust SDK)
+  - type: dropdown
+    id: embedding_cache
     attributes:
-      label: What happened & exact error output
-      description: Mention whether FASTEMBED_CACHE_DIR was set and whether this happened on the first cold call.
+      label: HF_HOME / FASTEMBED_CACHE_DIR
+      description: GUI MCP clients often do not inherit shell environment variables. If you set them, they must also be in the client's MCP `env` block.
+      options:
+        - Neither is set
+        - Set in my shell only
+        - Set in the MCP client's env block (and in my shell)
+        - Set in the MCP client's env block only
+        - Not sure
     validations:
       required: true
+  - type: input
+    id: embedding_cache_value
+    attributes:
+      label: Cache directory values (redacted)
+      description: If either is set, the value with your user name removed. Say whether the model had already been downloaded when the problem happened.
+      placeholder: e.g. FASTEMBED_CACHE_DIR=C:\Users\<user>\.memoire\fastembed_cache (model already cached)
+  - type: dropdown
+    id: warmup
+    attributes:
+      label: Result of `memoire-mcp --warmup`
+      description: Run it with the same environment variables as the client. It prints to stderr only.
+      options:
+        - Succeeded
+        - Failed (paste the error below)
+        - Not run
+        - Not applicable (not using memoire-mcp)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps, starting from a clean install if possible. Use synthetic, non-sensitive text for anything you store.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead, and the exact error message. Mention whether it happened on the first cold call or after a restart of the client.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (redacted)
+      description: MCP client log, `memoire-mcp` stderr, or Python/Rust traceback. Remove secrets, memory contents, and personal paths first.
+      render: text
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Privacy check
+      options:
+        - label: I removed API keys, tokens, database files, memory contents, and personal paths from this report.
+          required: true
