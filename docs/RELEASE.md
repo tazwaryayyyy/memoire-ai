@@ -2,7 +2,7 @@
 
 This guide covers technical GitHub releases, manually gated PyPI Trusted Publishing in CI, and
 the manual publishing steps for crates.io and the Official MCP Registry. `0.1.0`, `0.1.1`,
-`0.1.2` and `0.2.0` are already published (see [Published Releases](#published-releases)); registries
+`0.1.2`, `0.2.0` and `0.2.1` are already published (see [Published Releases](#published-releases)); registries
 never accept the same version twice, so any fix needs a new version.
 
 ## Release Contract
@@ -22,6 +22,29 @@ The C library (`libmemoire.so` / `libmemoire.dylib` / `memoire.dll`) is still bu
 for the C FFI and attached to GitHub Releases separately.
 
 ## Published Releases
+
+`0.2.1` (alpha): tag `v0.2.1` (commit `f0845fb`), published `2026-12-18` from
+`https://github.com/tazwaryayyyy/memoire-ai`. It supersedes `0.1.0` to `0.2.0`.
+
+- PyPI `memoire-engine` `0.2.1`: three `cp310-abi3` wheels (`manylinux_2_28_x86_64`,
+  `macosx_11_0_arm64`, `win_amd64`) and no sdist; upload time `2026-12-18T11:00:30Z`. Import name
+  `memoire_engine`. Published via GitHub Actions PyPI Trusted Publishing (OIDC + PEP 740
+  provenance).
+- PyPI `memoire-mcp` `0.2.1`: wheel and sdist; requires `memoire-engine>=0.2.1,<0.3.0`,
+  `mcp[cli]>=1.30.0,<2`, `pydantic>=2,<3`, and `anyio>=4,<5`; upload time `2026-12-18T11:01:09Z`.
+  Published via GitHub Actions PyPI Trusted Publishing (OIDC + PEP 740 provenance); verified in a
+  clean room with `uvx --refresh memoire-mcp==0.2.1 --warmup` (exit code `0`, `0` bytes on stdout,
+  `Warmup OK in 0.6s`). That check exercises package boot and inference, not an MCP client.
+- crates.io `memoire-engine` `0.2.1` (library name `memoire`), created `2026-12-18T11:07:47Z`, not
+  yanked; verified in a clean room with `cargo add memoire-engine@0.2.1 && cargo check`
+  (`1m 15s`). The `docs.rs` page for `0.2.1` returns HTTP `200` and the build is not marked
+  failed.
+- Official MCP Registry `io.github.tazwaryayyyy/memoire-mcp` `0.2.1`: `status: active`,
+  `isLatest: true`.
+- GitHub Release `v0.2.1 (alpha)`, published as `Latest`, with `SHA256SUMS.txt` and platform
+  archives.
+- Changes against `0.2.0` are listed in `CHANGELOG.md` under `[0.2.1]`. No retrieval or trust
+  default changed and no accuracy improvement is claimed for this release.
 
 `0.2.0` (alpha): tag `v0.2.0` (commit `eb81e18`), published `2026-12-14` from
 `https://github.com/tazwaryayyyy/memoire-ai`.
@@ -99,24 +122,22 @@ Known, immutable provenance differences in `0.1.0`:
 
 Never move or delete a published tag, and never reuse a published version number.
 
-## Next Release: `0.2.1` (In This Tree, Not Published)
+## Next Release
 
-The versions in this tree are `0.2.1`. Nothing numbered `0.2.1` is recorded as published; the
-latest release above is `0.2.0`. Before tagging `v0.2.1`:
+No version after `0.2.1` is prepared: the versions in this tree are `0.2.1`, which is published
+(see [Published Releases](#published-releases)). Open items recorded after the `0.2.1` release:
 
-- CI is green on all three operating systems for the exact commit to be tagged. In particular,
-  `store::tests::external_commits_during_concurrent_use_never_duplicate_results` previously failed
-  on a Windows runner with `DatabaseBusy`; the busy-timeout and retry change is only confirmed by
-  a passing Windows run.
-- Run `cargo test --locked` and the three Python suites with the real embedding model, then
-  `memoire-mcp --warmup`, on a machine other than a CI runner.
-- Run the Release workflow by `workflow_dispatch` on the release branch.
+- **No real MCP client has been verified end to end on the published `0.2.1` packages**
+  (`remember`, `recall`, restart the client, `recall`). The clean-room `--warmup` run above does
+  not exercise a client, and GUI clients often do not inherit `HF_HOME` or
+  `FASTEMBED_CACHE_DIR` from a shell, so those must be set in the client's own `env` block.
+- This guide does not record a passing Windows run of
+  `store::tests::external_commits_during_concurrent_use_never_duplicate_results` on the tagged
+  commit, which is what would confirm the `0.2.1` busy-timeout and retry change (see
+  `CHANGELOG.md`, `[0.2.1]`, Fixed).
 
-After publishing, add the entry under Published Releases, date the `[0.2.1]` section of
-`CHANGELOG.md`, and update the "latest release" wording in `README.md`, `SECURITY.md`,
-`bindings/python/README.md` and `mcp-server/README.md`. Verify one real MCP client end to end
-(`remember`, `recall`, restart the client, `recall`) on the published packages; a clean-room
-`--warmup` does not exercise a client.
+Any further fix needs a new version: registries never accept the same version twice, and a
+published tag is never moved.
 
 ## Tag Release
 
@@ -200,7 +221,7 @@ Order matters because each later step checks or depends on the earlier one:
    (OIDC + PEP 740 provenance attestations) and waits for
    `https://pypi.org/pypi/memoire-engine/<version>/json` to return HTTP 200; once approved,
    `publish-pypi-mcp` then publishes the `memoire-mcp` wheel and sdist (which depend on the
-   `memoire-engine` range in `mcp-server/pyproject.toml`, currently `>=0.2.1,<0.3.0` in this tree, and require
+   `memoire-engine` range in `mcp-server/pyproject.toml`, currently `>=0.2.1,<0.3.0`, and require
    `mcp-name: io.github.tazwaryayyyy/memoire-mcp` in the README).
 2. **crates.io (manual)**: publish `memoire-engine` (`cargo publish --dry-run --locked` first,
    then `cargo publish --locked`).

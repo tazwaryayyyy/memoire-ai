@@ -5,9 +5,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Build](https://github.com/tazwaryayyyy/memoire-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/tazwaryayyyy/memoire-ai/actions)
 
-> **Status: alpha. This source tree is `0.2.1`.** `0.2.0` is published on [PyPI (`memoire-engine` / `memoire-mcp`)](https://pypi.org/project/memoire-mcp/), [crates.io (`memoire-engine`)](https://crates.io/crates/memoire-engine), and the [Official MCP Registry](https://registry.modelcontextprotocol.io/).
-> Until those registries list `0.2.1`, it is unreleased and the install commands below give you
-> `0.2.0` ([what changed](CHANGELOG.md)).
+> **Status: alpha. `0.2.1` is the latest published release** (2026-12-18, tag `v0.2.1`), on [PyPI (`memoire-engine` / `memoire-mcp`)](https://pypi.org/project/memoire-mcp/), [crates.io (`memoire-engine`)](https://crates.io/crates/memoire-engine), and the [Official MCP Registry](https://registry.modelcontextprotocol.io/). It supersedes `0.1.0` to `0.2.0`
+> ([what changed](CHANGELOG.md); [provenance](docs/RELEASE.md#published-releases)).
 > Prebuilt Python wheels cover Linux `x86_64` (`manylinux_2_28`), macOS `arm64`, and
 > Windows `x86_64` only. The unrelated PyPI project `memoire` is a different package; do not
 > install it expecting this one.
@@ -78,9 +77,9 @@ tests only.
 
 | Component | Path | Status |
 |---|---|---|
-| Rust core (`memoire-engine`, lib name `memoire`) | `src/` | **Supported** (`crates.io` `0.2.0`) |
-| Python SDK (`memoire-engine`, `import memoire_engine`) | `bindings/python/` | **Supported** (PyPI `0.2.0`: Linux `x86_64`, macOS `arm64`, Windows `x86_64`) |
-| MCP server (`memoire-mcp`, `python -m memoire_mcp`) | `mcp-server/` | **Supported** (PyPI `0.2.0` & Official MCP Registry) |
+| Rust core (`memoire-engine`, lib name `memoire`) | `src/` | **Supported** (`crates.io` `0.2.1`) |
+| Python SDK (`memoire-engine`, `import memoire_engine`) | `bindings/python/` | **Supported** (PyPI `0.2.1`: Linux `x86_64`, macOS `arm64`, Windows `x86_64`) |
+| MCP server (`memoire-mcp`, `python -m memoire_mcp`) | `mcp-server/` | **Supported** (PyPI `0.2.1` & Official MCP Registry) |
 | CLI (`memoire-cli`) | `src/bin/cli.rs` | Secondary: tested, built from source |
 | C FFI (`libmemoire`, `include/memoire.h`) | `src/ffi.rs` | Secondary: header/ABI parity is tested; the Node and Go wrappers on top of it are not maintained. See [docs/FFI_GUIDE.md](docs/FFI_GUIDE.md) |
 | HTTP server (`memoire-server`) | `src/bin/memoire_server.rs` | **Experimental, local-only** (loopback bind, no option to change it) |
@@ -103,9 +102,9 @@ pip install memoire-engine    # import memoire_engine
 cargo add memoire-engine
 ```
 
-Prebuilt PyPI wheels exist only for Linux `x86_64` (`manylinux_2_28`), macOS `arm64`, and
-Windows `x86_64` (there is no `memoire-engine` sdist on PyPI). Other platforms must build from
-source below.
+These commands install `0.2.1`, the latest published release. Prebuilt PyPI wheels exist only
+for Linux `x86_64` (`manylinux_2_28`), macOS `arm64`, and Windows `x86_64` (there is no
+`memoire-engine` sdist on PyPI). Other platforms must build from source below.
 
 ## Build and Install (from source)
 
@@ -159,7 +158,7 @@ with Memoire("agent.db", namespace="billing-agent") as m:
 
 ### Rust
 
-Published on crates.io as `memoire-engine` (`0.2.0`; `cargo add memoire-engine`). The library
+Published on crates.io as `memoire-engine` (`0.2.1`; `cargo add memoire-engine`). The library
 target is named `memoire`:
 
 ```rust
@@ -346,7 +345,7 @@ Run after each `remember()` for each new chunk, against live `trial`/`active` an
    or `Legacy` verdict **quarantines** it instead: hidden from default recall, not
    deleted by this step, restored with `unquarantine` (CLI: `memoire-cli unquarantine <ID>`; MCP:
    `memoire_unquarantine`, admin-gated). Opt-in maintenance (`maintenance_pass`) leaves
-   quarantined rows alone in the `0.2.1` tree; in `0.2.0` and earlier its 30-day low-importance
+   quarantined rows alone since `0.2.1`; in `0.2.0` and earlier its 30-day low-importance
    rule could delete them (see [Architecture](docs/ARCHITECTURE.md#background-maintenance-scheduler-component-6)). Restoring the loser does not resolve the
    contradiction: **both memories are then live**, until you `forget` one or a later check
    hides one again.
@@ -418,7 +417,9 @@ Client configuration (any MCP stdio client; point at the virtualenv's script):
 }
 ```
 
-(Windows: `...\.venv\Scripts\memoire-mcp.exe`.) Copy-paste setup for Claude Code
+(Windows: `...\.venv\Scripts\memoire-mcp.exe`.) These client configurations have not been
+verified end to end in a live MCP client on a published version; the only `0.2.1` check so far
+is a clean-room `uvx --refresh memoire-mcp==0.2.1 --warmup`. Copy-paste setup for Claude Code
 (`claude mcp add ...`) and Cursor (`mcp.json`) is in [mcp-server/README.md](mcp-server/README.md).
 Setting `FASTEMBED_CACHE_DIR` (or `HF_HOME`)
 avoids a per-workspace model download; the first tool call that needs the embedder may
@@ -559,9 +560,9 @@ Model `gemini-3.5-flash-lite`, temperature 0, 12 unseen task families x 12 sessi
 - A diagnostic on the development families found that models asked to flag outdated notes
   tended to flag the valid replacement rather than the stale note (trust-authority bias), so
   nothing is hidden or demoted on a model's say-so.
-- **`0.2.0` keeps `P_base` (no discounting) as the only behaviour, with no flag for the other
-  rule, and makes no default accuracy claim.** The `0.2.1` tree changes no retrieval or trust
-  default and makes no accuracy claim either.
+- **`0.2.0` and `0.2.1` keep `P_base` (no discounting) as the only behaviour, with no flag for
+  the other rule, and make no default accuracy claim.** `0.2.1` changes no retrieval or trust
+  default.
 
 ## Known Limitations
 
@@ -620,10 +621,10 @@ Model `gemini-3.5-flash-lite`, temperature 0, 12 unseen task families x 12 sessi
    a function larger than `chunk_size * 3` bytes is split at nested definitions and then by line
    rather than truncated. Only the fence lines are left out, unless the info string holds more
    than a language tag (for example a file name), in which case it is kept. What remains:
-   - **Affects `0.2.0` and earlier; fixed in `0.2.1`.** `0.2.0` and earlier drop prose around a
-     tagged fence, and can drop imports and the start or end of a large function. The fix is in
-     the `0.2.1` tree, which is not published yet; on `0.2.0`, store lessons without a language
-     tag on the fence.
+   - **Affects `0.2.0` and earlier; fixed in the published `0.2.1`.** `0.2.0` and earlier drop
+     prose around a tagged fence, and can drop imports and the start or end of a large function.
+     Upgrade to `0.2.1` (tag `v0.2.1`); on `0.2.0` or earlier, store lessons without a language
+     tag on the fence. Rows stored by earlier versions are not rewritten.
    - **One note becomes several rows.** A lesson and its example are stored, ranked and
      reinforced separately, and with the default trial cap a recall returns at most one of them
      until it is verified.

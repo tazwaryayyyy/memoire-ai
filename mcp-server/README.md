@@ -11,11 +11,10 @@ MCP stdio server for Memoire. Python package: `memoire_mcp`. Console script:
 uvx memoire-mcp          # or: pip install memoire-mcp
 ```
 
-This README describes `0.2.1`. If PyPI does not list `0.2.1` yet, it is unreleased: the commands
-above install `0.2.0` (`memoire-engine>=0.2.0,<0.3.0`), and you need a source checkout (below) for
-`0.2.1`. `memoire-mcp` `0.2.1` adds no tools (the admin-gated `memoire_unquarantine` arrived in
-`0.2.0`) and depends on `memoire-engine>=0.2.1,<0.3.0` (import name `memoire_engine`), which has
-prebuilt wheels only for Linux `x86_64` (`manylinux_2_28`), macOS
+This README describes `0.2.1`, the latest release on PyPI (published 2026-12-18; tag `v0.2.1`),
+which supersedes `0.1.0` to `0.2.0`. `memoire-mcp` `0.2.1` adds no tools (the admin-gated
+`memoire_unquarantine` arrived in `0.2.0`) and depends on `memoire-engine>=0.2.1,<0.3.0` (import
+name `memoire_engine`), which has prebuilt wheels only for Linux `x86_64` (`manylinux_2_28`), macOS
 `arm64` and Windows `x86_64` and no sdist, so installing `memoire-mcp` fails on other platforms
 unless you build from source (below). The unrelated PyPI project `memoire` must never be installed
 in its place.
@@ -60,8 +59,9 @@ placeholders; on Windows use `...\.venv\Scripts\memoire-mcp.exe` and a path such
 `C:\Users\you\.memoire\memoire.db`.
 
 Set `FASTEMBED_CACHE_DIR` to **one absolute, user-owned directory** in every client, and run
-`memoire-mcp --warmup` once with the same value before first use. Without it (and without
-`HF_HOME`), the embedding model (about 87 MiB) is downloaded into `./.fastembed_cache` relative to
+`memoire-mcp --warmup` once with the same value before first use. If `HF_HOME` is also set it
+takes precedence and `FASTEMBED_CACHE_DIR` is ignored, so give the client and `--warmup` the same
+pair of values. Without either variable, the embedding model (about 87 MiB) is downloaded into `./.fastembed_cache` relative to
 the server's working directory, i.e. once per project, and the first tool call that needs the
 embedder can exceed a client's tool timeout. Details and the security caveat are in
 [Model cache and warmup](#model-cache-and-warmup).
@@ -121,8 +121,11 @@ Put this in `~/.cursor/mcp.json` (all projects) or `<project>/.cursor/mcp.json`:
 The old `python /path/to/mcp-server/server.py` invocation no longer exists. `uvx memoire-mcp`
 also works: the maintainer ran `uvx memoire-mcp==0.1.0` end to end by hand (remember, recall and
 feedback across sessions). That run was on `0.1.0` and has not been repeated for `0.1.1`, `0.1.2`, `0.2.0` or `0.2.1`
-(for `0.2.0`, only `uvx --refresh memoire-mcp==0.2.0 --warmup` was verified). It is
-not part of CI, and the client configuration blocks above have not been tested with `uvx`.
+(for `0.2.0` and `0.2.1`, only `uvx --refresh memoire-mcp==<version> --warmup` was verified, which
+checks package boot and inference but not a client). It is not part of CI. The client
+configuration blocks above have not been tested with `uvx`, and no `uvx` client configuration has
+been verified in a live GUI MCP client (`remember`, `recall`, restart the client, `recall`) on any
+published version.
 
 ### `MEMOIRE_TRIAL_CAP`
 
