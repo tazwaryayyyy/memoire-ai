@@ -120,12 +120,14 @@ Put this in `~/.cursor/mcp.json` (all projects) or `<project>/.cursor/mcp.json`:
 
 The old `python /path/to/mcp-server/server.py` invocation no longer exists. `uvx memoire-mcp`
 also works: the maintainer ran `uvx memoire-mcp==0.1.0` end to end by hand (remember, recall and
-feedback across sessions). That run was on `0.1.0` and has not been repeated for `0.1.1`, `0.1.2`, `0.2.0` or `0.2.1`
-(for `0.2.0` and `0.2.1`, only `uvx --refresh memoire-mcp==<version> --warmup` was verified, which
-checks package boot and inference but not a client). It is not part of CI. The client
-configuration blocks above have not been tested with `uvx`, and no `uvx` client configuration has
-been verified in a live GUI MCP client (`remember`, `recall`, restart the client, `recall`) on any
-published version.
+feedback across sessions). That run was on `0.1.0` and has not been repeated for `0.1.1`, `0.1.2` or
+`0.2.0` (for `0.2.0`, only `uvx --refresh memoire-mcp==0.2.0 --warmup` was verified, which checks
+package boot and inference but not a client). It is not part of CI. The client configuration blocks
+above have not been tested with `uvx`. For `0.2.1`, a `uvx` configuration was run by hand in a live GUI
+MCP client (`remember`, `recall`, restart the client, `recall`): Claude Desktop on Windows is verified
+(see [`docs/testing/claude-desktop-windows-0.2.1.md`](../docs/testing/claude-desktop-windows-0.2.1.md));
+Claude Code and Cursor are not yet verified live on `0.2.1`. No other client or published version
+has a recorded live-client run.
 
 ### `MEMOIRE_TRIAL_CAP`
 

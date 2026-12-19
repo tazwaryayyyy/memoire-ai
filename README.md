@@ -417,9 +417,12 @@ Client configuration (any MCP stdio client; point at the virtualenv's script):
 }
 ```
 
-(Windows: `...\.venv\Scripts\memoire-mcp.exe`.) These client configurations have not been
-verified end to end in a live MCP client on a published version; the only `0.2.1` check so far
-is a clean-room `uvx --refresh memoire-mcp==0.2.1 --warmup`. Copy-paste setup for Claude Code
+(Windows: `...\.venv\Scripts\memoire-mcp.exe`.) These virtualenv-script configurations have not
+themselves been verified in a live MCP client. Claude Desktop on Windows is verified on `0.2.1`
+with a `uvx` configuration (see
+[`docs/testing/claude-desktop-windows-0.2.1.md`](docs/testing/claude-desktop-windows-0.2.1.md) and
+[`BETA_TESTING.md`](BETA_TESTING.md)); Claude Code and Cursor are not yet verified live on `0.2.1`.
+Copy-paste setup for Claude Code
 (`claude mcp add ...`) and Cursor (`mcp.json`) is in [mcp-server/README.md](mcp-server/README.md).
 Setting `FASTEMBED_CACHE_DIR` (or `HF_HOME`)
 avoids a per-workspace model download; the first tool call that needs the embedder may

@@ -127,10 +127,12 @@ Never move or delete a published tag, and never reuse a published version number
 No version after `0.2.1` is prepared: the versions in this tree are `0.2.1`, which is published
 (see [Published Releases](#published-releases)). Open items recorded after the `0.2.1` release:
 
-- **No real MCP client has been verified end to end on the published `0.2.1` packages**
-  (`remember`, `recall`, restart the client, `recall`). The clean-room `--warmup` run above does
-  not exercise a client, and GUI clients often do not inherit `HF_HOME` or
-  `FASTEMBED_CACHE_DIR` from a shell, so those must be set in the client's own `env` block.
+- **One real MCP client has been verified end to end on the published `0.2.1` packages**
+  (`remember`, `recall`, restart the client, `recall`): Claude Desktop on Windows is verified (see
+  [`testing/claude-desktop-windows-0.2.1.md`](testing/claude-desktop-windows-0.2.1.md)); Claude Code
+  and Cursor are not yet verified live on `0.2.1`. The clean-room `--warmup` run above does not
+  exercise a client, and GUI clients often do not inherit `HF_HOME` or `FASTEMBED_CACHE_DIR` from a
+  shell, so those must be set in the client's own `env` block.
 - This guide does not record a passing Windows run of
   `store::tests::external_commits_during_concurrent_use_never_duplicate_results` on the tagged
   commit, which is what would confirm the `0.2.1` busy-timeout and retry change (see
