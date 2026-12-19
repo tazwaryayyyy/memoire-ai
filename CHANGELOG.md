@@ -5,10 +5,9 @@ All notable changes to Memoire will be documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/).
 
-> **Release status:** `0.2.0` (alpha) is the latest published release (2026-12-14, tag `v0.2.0`,
-> commit `eb81e18`; see `docs/RELEASE.md`, Published Releases, for provenance). `0.2.1` is the
-> version in this tree and is **not published**. The `[0.2.1] — Unreleased` section holds the
-> entries that landed after the `v0.2.0` tag, `[0.2.0]` those after the `v0.1.2`
+> **Release status:** `0.2.1` (alpha) is the latest published release (2026-12-18, tag `v0.2.1`,
+> commit `f0845fb`; see `docs/RELEASE.md`, Published Releases, for provenance). The `[0.2.1]`
+> section holds the entries that landed after the `v0.2.0` tag, `[0.2.0]` those after the `v0.1.2`
 > tag, `[0.1.2]` those after the `v0.1.1` tag, and `[0.1.1]` those after the `v0.1.0` tag (see
 > README Known Limitation 5 for how the published `0.1.0` artifacts differ from each other). The
 > pre-publication milestones at the bottom (including an older one also numbered `0.2.0`, and a
@@ -18,10 +17,10 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.2.1] — Unreleased
+## [0.2.1] — 2026-12-18
 
-Everything below landed on `main` after the `v0.2.0` tag (`eb81e18`). Nothing numbered `0.2.1`
-is published yet.
+Everything below landed on `main` after the `v0.2.0` tag (`eb81e18`) and is in the published
+`0.2.1` (tag `v0.2.1`, commit `f0845fb`).
 
 ### Upgrade notes (behaviour changes)
 - **`memoire-mcp` requires `memoire-engine>=0.2.1,<0.3.0`** (was `>=0.2.0,<0.3.0`).
@@ -48,8 +47,10 @@ is published yet.
   `with_write_connection` retries a write that fails with `SQLITE_BUSY` and left no transaction
   open, up to three attempts, pausing 50 ms doubling plus jitter in between. Other errors are
   not retried. Three tests cover the retry, the attempt limit and the no-retry case. Whether
-  this clears the `DatabaseBusy` failure seen on a Windows CI runner is confirmed only by a green
-  three-OS CI run on this tree.
+  this clears the `DatabaseBusy` failure seen on a Windows CI runner is confirmed only by a
+  passing Windows run of
+  `store::tests::external_commits_during_concurrent_use_never_duplicate_results`; none is
+  recorded here.
 - **Maintenance no longer deletes quarantined memories** (`src/store.rs`):
   `Store::maintenance_pass()` skips `store_state = 'quarantined'` in its 30-day rule (live rows
   with `reinforcement_count = 0` and `importance_base < 0.12`). Quarantine is what a heuristic
