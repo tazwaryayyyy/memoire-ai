@@ -284,3 +284,29 @@ fn reinforce_if_used_attributes_long_outputs_by_containment() {
         .unwrap());
     assert_eq!(m.export_all().unwrap()[0].reinforcement_count, 1);
 }
+
+#[test]
+fn export_namespace_full_includes_quarantined_rows_with_failure_history() {
+    let m = engine(ScoringConfig::default());
+    let bad = m.remember("a harmful lesson").unwrap()[0];
+    m.remember("a helpful lesson").unwrap();
+    m.penalize_if_used(&[bad], 1.0).unwrap();
+    m.penalize_if_used(&[bad], 1.0).unwrap();
+
+    let normal = m.export_namespace().unwrap();
+    assert_eq!(normal["memoire_export_version"], 1);
+    assert_eq!(normal["include_quarantined"], false);
+    assert_eq!(normal["memories"].as_array().unwrap().len(), 1);
+
+    let full = m.export_namespace_full().unwrap();
+    assert_eq!(full["memoire_export_version"], 1);
+    assert_eq!(full["include_quarantined"], true);
+    let rows = full["memories"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let bad_row = rows
+        .iter()
+        .find(|r| r["content"] == "a harmful lesson")
+        .expect("quarantined row must be present in full export");
+    assert_eq!(bad_row["store_state"], "quarantined");
+    assert_eq!(bad_row["failure_count"], 2);
+}

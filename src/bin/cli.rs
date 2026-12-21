@@ -9,7 +9,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Read, Write};
 use std::process;
 
 use memoire::Memoire;
@@ -144,12 +144,12 @@ fn parse_args_from(raw: Vec<String>) -> Result<Args, String> {
                 return Err("remember requires text (or \"-\" to read stdin)".into());
             }
             let text = if text == "-" {
+                let mut buf = String::new();
                 io::stdin()
                     .lock()
-                    .lines()
-                    .map_while(|l| l.ok())
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("failed to read stdin: {e}"))?;
+                buf
             } else {
                 raw[i..].join(" ")
             };
@@ -471,9 +471,19 @@ fn run() -> anyhow::Result<()> {
             let db_path = std::fs::canonicalize(&args.db)
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| args.db.clone());
-            let db_size = fs::metadata(&args.db)
-                .map(|meta| format!("{:.1} KB", meta.len() as f64 / 1024.0))
-                .unwrap_or_else(|_| "unknown".into());
+            let total_bytes: u64 = [
+                args.db.clone(),
+                format!("{}-wal", args.db),
+                format!("{}-shm", args.db),
+            ]
+            .iter()
+            .filter_map(|p| fs::metadata(p).ok().map(|meta| meta.len()))
+            .sum();
+            let db_size = if total_bytes > 0 || std::path::Path::new(&args.db).exists() {
+                format!("{:.1} KB (incl. WAL/SHM)", total_bytes as f64 / 1024.0)
+            } else {
+                "unknown".into()
+            };
 
             println!();
             println!("  Memoire Database Info");
@@ -482,7 +492,7 @@ fn run() -> anyhow::Result<()> {
             println!("  Namespace:  {}", args.ns);
             println!("  Size:       {db_size}");
             println!("  Chunks:     {count}");
-            println!("  Model:      all-MiniLM-L6-v2 (384-dim)");
+            println!("  Model:      configured embedder (default: all-MiniLM-L6-v2, 384-dim)");
             println!("  Engine:     fastembed + rusqlite (bundled SQLite)");
             println!();
         }
@@ -492,7 +502,12 @@ fn run() -> anyhow::Result<()> {
 }
 
 fn score_bar(score: f32, width: usize) -> String {
-    let filled = (score * width as f32).round() as usize;
+    let safe = if score.is_finite() {
+        score.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let filled = (safe * width as f32).round() as usize;
     let empty = width.saturating_sub(filled);
     format!("[{}{}]", "█".repeat(filled), "░".repeat(empty))
 }
@@ -598,5 +613,17 @@ mod tests {
             Command::Clear { confirmed: true }
         ));
         assert!(parse(&["clear", "--namespace", "x", "--confirm"]).is_err());
+    }
+
+    #[test]
+    fn score_bar_handles_bounds_and_non_finite_values() {
+        assert_eq!(score_bar(0.0, 4), "[░░░░]");
+        assert_eq!(score_bar(0.5, 4), "[██░░]");
+        assert_eq!(score_bar(1.0, 4), "[████]");
+        assert_eq!(score_bar(-1.0, 4), "[░░░░]");
+        assert_eq!(score_bar(2.0, 4), "[████]");
+        assert_eq!(score_bar(f32::NAN, 4), "[░░░░]");
+        assert_eq!(score_bar(f32::INFINITY, 4), "[░░░░]");
+        assert_eq!(score_bar(f32::NEG_INFINITY, 4), "[░░░░]");
     }
 }

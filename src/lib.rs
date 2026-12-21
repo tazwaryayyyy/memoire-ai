@@ -444,18 +444,29 @@ impl Memoire {
         }
         log::debug!("remember(): {} chunk(s)", chunks.len());
 
-        let embeddings = self
-            .embedder
-            .embed(chunks.clone())
-            .map_err(MemoireError::Embedding)?;
-
-        let mut ids = Vec::with_capacity(chunks.len());
-        for (chunk, embedding) in chunks.iter().zip(embeddings.iter()) {
-            let fp = fingerprint(chunk);
-            if self.store.fingerprint_exists(&fp)? {
+        // Filter exact duplicates (both in-store and intra-call) BEFORE invoking ONNX embedding (Bug N4, #144).
+        let mut seen_fps: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(chunks.len());
+        let mut pending: Vec<(String, String)> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let fp = fingerprint(&chunk);
+            if !seen_fps.insert(fp.clone()) || self.store.fingerprint_exists(&fp)? {
                 continue;
             }
+            pending.push((chunk, fp));
+        }
+        if pending.is_empty() {
+            return Ok(vec![]);
+        }
 
+        let to_embed: Vec<String> = pending.iter().map(|(c, _)| c.clone()).collect();
+        let embeddings = self
+            .embedder
+            .embed(to_embed)
+            .map_err(MemoireError::Embedding)?;
+
+        let mut ids = Vec::with_capacity(pending.len());
+        for ((chunk, _fp), embedding) in pending.iter().zip(embeddings.iter()) {
             // Quality-gated admission hides low-scoring chunks as `shadow`. A later,
             // independent restatement of one corroborates it: promote the hidden row to
             // `trial` instead of inserting a duplicate. Not evidence of usefulness, so no
@@ -729,6 +740,11 @@ impl Memoire {
         self.store.export_namespace()
     }
 
+    /// Export the current namespace including quarantined rows and their failure history.
+    pub fn export_namespace_full(&self) -> Result<serde_json::Value> {
+        self.store.export_namespace_full()
+    }
+
     /// Import a memory snapshot into the current namespace, treating it as
     /// untrusted: only `content` is used ([`ImportTrust::Reset`]).
     pub fn import_namespace(&self, snapshot: &serde_json::Value) -> Result<usize> {
@@ -782,10 +798,15 @@ impl Memoire {
                     .map(|f| f as f32)
                     .unwrap_or(0.5);
                 let created_at = mem.get("created_at").and_then(|v| v.as_i64());
-                self.store.update_imported_metadata(
+                let failure_count = mem
+                    .get("failure_count")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                self.store.update_imported_metadata_with_failures(
                     &ids,
                     trust_ema,
                     reinforcement_count,
+                    failure_count,
                     importance_base,
                     confidence,
                     created_at,
@@ -862,23 +883,45 @@ impl Memoire {
         self.recall_explained_with_options(query, top_k, false)
     }
 
+    pub fn resolve_contradictions_detailed(
+        &self,
+        memory_id: i64,
+    ) -> Result<store::ConflictResolutionReport> {
+        self.store.resolve_contradictions_detailed(memory_id)
+    }
+
     /// [`Memoire::recall_explained`] with the `include_hidden` switch of
     /// [`Memoire::recall_with_options`]: `true` also returns hidden rows (`shadow`,
     /// `probationary`, `quarantined`) and skips the trial cap.
+    ///
+    /// Returns pure cosine similarity in `semantic_score` and the *actual* retrieval
+    /// ranking score in `rank_score` (fixes `#47–#49, #118–#120`, Bug N6).
     pub fn recall_explained_with_options(
         &self,
         query: &str,
         top_k: usize,
         include_hidden: bool,
     ) -> Result<Vec<RecallAttribution>> {
-        let memories = self.recall_with_options(query, top_k, include_hidden)?;
-        Ok(memories
+        if self.store.count()? == 0 || top_k == 0 {
+            return Ok(vec![]);
+        }
+        let query_vec = self
+            .embedder
+            .embed(vec![query.to_string()])
+            .map_err(MemoireError::Embedding)?
             .into_iter()
-            .map(|memory| {
+            .next()
+            .unwrap_or_default();
+        let pairs = self
+            .store
+            .search_with_raw_cos(&query_vec, top_k, include_hidden)?;
+        Ok(pairs
+            .into_iter()
+            .map(|(memory, raw_cos)| {
                 let mut reasons = Vec::new();
-                if memory.score >= 0.75 {
+                if raw_cos >= 0.75 {
                     reasons.push("high semantic relevance".to_string());
-                } else if memory.score >= 0.45 {
+                } else if raw_cos >= 0.45 {
                     reasons.push("moderate semantic relevance".to_string());
                 } else {
                     reasons.push("weak semantic relevance".to_string());
@@ -906,14 +949,11 @@ impl Memoire {
                 }
 
                 RecallAttribution {
-                    semantic_score: memory.score,
+                    semantic_score: raw_cos,
                     trust: memory.trust,
                     uncertainty: memory.uncertainty,
                     effective_weight: memory.effective_weight,
-                    rank_score: (0.65 * memory.score
-                        + 0.25 * memory.trust
-                        + 0.10 * memory.effective_weight)
-                        .clamp(0.0, 1.0),
+                    rank_score: memory.score,
                     memory,
                     reasons,
                 }

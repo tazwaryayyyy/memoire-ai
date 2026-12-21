@@ -10,6 +10,7 @@ use ort::{
     session::{builder::GraphOptimizationLevel, Session},
     value::Tensor,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ NLI-style Contradiction Detection ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
@@ -285,6 +286,11 @@ impl NliChecker {
         Self {
             onnx: Some(Arc::new(onnx)),
         }
+    }
+
+    /// Returns `true` when an ONNX NLI classifier (or test classifier) is attached.
+    pub fn has_model(&self) -> bool {
+        self.onnx.is_some()
     }
 
     /// Compute an NLI label for the pair (premise, hypothesis).
@@ -827,11 +833,18 @@ impl QualityMeta {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn now_ts() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn now_ts() -> i64 {
+    // Avoid `std::time::SystemTime::now()` panic on `wasm32-unknown-unknown` (#193).
+    0
 }
 
 pub fn normalize_text(text: &str) -> String {
@@ -841,13 +854,10 @@ pub fn normalize_text(text: &str) -> String {
         .join(" ")
 }
 
-/// ÃƒÂ¢Ã…â€œÃ¢â‚¬Â¦ FIX #2 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Stable content fingerprint using BLAKE3.
+/// Stable content fingerprint using BLAKE3 over `normalize_text(text)`.
 ///
-/// BLAKE3 produces a deterministic 256-bit hash regardless of Rust version,
-/// platform, or compiler flags. The previous `DefaultHasher` was explicitly
-/// non-stable across Rust versions, silently breaking deduplication after
-/// `rustup update`. Input is case-folded and whitespace-normalised before
-/// hashing so semantically identical text always deduplicates.
+/// Produces a deterministic 256-bit hash regardless of Rust version, platform,
+/// or compiler flags.
 pub fn fingerprint(text: &str) -> String {
     let norm = normalize_text(text);
     blake3::hash(norm.as_bytes()).to_hex().to_string()
@@ -934,20 +944,27 @@ pub fn extract_features(
     };
 
     // Evidence: high-precision structural signals that complement semantic scoring.
-    // Presence of measurement data is a reliable indicator of empirical grounding.
+    // Match whole words (Bug N16) so "tested" does not hit "untested" or "contested".
     let norm = normalize_text(text);
     let has_number = norm.chars().any(|c| c.is_ascii_digit());
-    let evidence_terms = [
+    let words: HashSet<String> = norm
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .collect();
+    let single_terms = [
         "confirmed",
         "metrics",
         "benchmark",
         "latency",
-        "error rate",
         "measured",
         "tested",
         "verified",
     ];
-    let evidence_hits = evidence_terms.iter().filter(|&&t| norm.contains(t)).count() as f32;
+    let mut evidence_hits = single_terms.iter().filter(|&&t| words.contains(t)).count() as f32;
+    if norm.contains("error rate") {
+        evidence_hits += 1.0;
+    }
     let evidence = (evidence_hits / 3.0 + if has_number { 0.15 } else { 0.0 }).clamp(0.0, 1.0);
 
     QualityFeatures {
@@ -1042,12 +1059,12 @@ const ATTRIBUTION_STOPWORDS: &[&str] = &[
     "what", "who", "how", "why", "there", "here", "these", "those", "always", "never", "avoid",
 ];
 
-/// Lower-cased ASCII-alphanumeric tokens of at least three characters, minus
-/// stopwords. Used for text attribution of feedback.
+/// Lower-cased Unicode-alphanumeric tokens of at least three characters, minus
+/// stopwords. Used for text attribution of feedback (#25).
 pub fn distinctive_tokens(text: &str) -> HashSet<String> {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .map(|t| t.to_ascii_lowercase())
-        .filter(|t| t.len() >= 3 && !ATTRIBUTION_STOPWORDS.contains(&t.as_str()))
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(|t| t.to_lowercase())
+        .filter(|t| t.chars().count() >= 3 && !ATTRIBUTION_STOPWORDS.contains(&t.as_str()))
         .collect()
 }
 
@@ -1065,9 +1082,14 @@ pub fn token_containment(memory: &str, output: &str) -> f32 {
     hit as f32 / mem.len() as f32
 }
 
+/// Unbounded evidence gravity score (fixes Bug N1 saturation tie when clamped to 1.0).
 pub fn compute_gravity_radius(trust_ema: f64, reinforcement_count: i64, age_days: f64) -> f64 {
-    let trust = trust_ema.clamp(0.0, 1.0);
-    let reinforcement_factor = (1.0_f64 + reinforcement_count as f64).ln();
+    let trust = if trust_ema.is_finite() {
+        trust_ema.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let reinforcement_factor = (1.0_f64 + reinforcement_count.max(0) as f64).ln();
     let age_stability = match age_days {
         d if d < 7.0 => 0.3,
         d if d < 30.0 => 0.6,
@@ -1078,20 +1100,24 @@ pub fn compute_gravity_radius(trust_ema: f64, reinforcement_count: i64, age_days
 
 /// Whether the incoming memory displaces the existing one in a contradiction.
 ///
-/// The decision rests on feedback evidence ([`compute_gravity_radius`]), not on ingest
-/// importance. Importance is now a weighted centroid cosine that rarely exceeds 0.5, so
-/// the old rule `importance > 0.50 + 0.40 * gravity` made the incoming memory lose to
-/// every incumbent, including one with no evidence at all, which hid corrections in
-/// favour of the lesson they correct. Now the side with more demonstrated value wins;
-/// on a tie (two unverified memories) the newer one wins, because a later statement is
-/// more likely to reflect the current state of the code.
+/// Compares the unbounded gravity values directly (no `[0.0, 1.0]` clamp, fixing
+/// Bug N1 where `rc=4, age>=30d` tied `rc=100, age>=30d` at `1.0`). On a true tie
+/// (two unverified memories or equal evidence), `incoming_is_newer` breaks the tie.
 pub fn should_supersede(
     incoming_gravity: f64,
     existing_gravity: f64,
     incoming_is_newer: bool,
 ) -> bool {
-    let incoming = incoming_gravity.clamp(0.0, 1.0);
-    let existing = existing_gravity.clamp(0.0, 1.0);
+    let incoming = if incoming_gravity.is_finite() {
+        incoming_gravity
+    } else {
+        0.0
+    };
+    let existing = if existing_gravity.is_finite() {
+        existing_gravity
+    } else {
+        0.0
+    };
     if (incoming - existing).abs() <= 1e-9 {
         incoming_is_newer
     } else {
@@ -1101,7 +1127,7 @@ pub fn should_supersede(
 
 /// Build quality metadata for a memory chunk.
 ///
-/// ÃƒÂ¢Ã…â€œÃ¢â‚¬Â¦ FIX #3 / #4: Takes the pre-computed embedding for semantic feature scoring
+/// Takes the pre-computed embedding for semantic feature scoring
 /// and stores the polarity tag for generalised contradiction detection.
 /// The `claim_key`/`claim_value` fields are populated later by
 /// `resolve_contradictions_for_id` when a contradiction is confirmed.
@@ -1198,6 +1224,29 @@ pub struct DefaultOracle {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl DefaultOracle {
+    /// Run weak verification against an explicit `threshold` (fixing hardcoded `0.50`, Bug N17).
+    pub fn verify_weak_with_threshold(
+        &self,
+        content: &str,
+        embedding: &[f32],
+        threshold: f32,
+    ) -> WeakVerifyResult {
+        let features = extract_features(embedding, content, &self.prototypes, 0.5);
+        let score = score_importance(&features, &self.weights);
+        let passed = score >= threshold;
+        WeakVerifyResult {
+            passed,
+            reason: if passed {
+                None
+            } else {
+                Some(format!("importance score below {threshold:.2}"))
+            },
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl IngestionOracle for DefaultOracle {
     fn verify_weak(&self, content: &str, embedding: &[f32]) -> WeakVerifyResult {
         if let Some(lang) = crate::chunker::detect_language(content) {
@@ -1244,17 +1293,7 @@ impl IngestionOracle for DefaultOracle {
             }
         }
 
-        let features = extract_features(embedding, content, &self.prototypes, 0.5);
-        let score = score_importance(&features, &self.weights);
-        let passed = score >= 0.50;
-        WeakVerifyResult {
-            passed,
-            reason: if passed {
-                None
-            } else {
-                Some("importance score below 0.50".to_string())
-            },
-        }
+        self.verify_weak_with_threshold(content, embedding, DEFAULT_QUALITY_GATE_THRESHOLD)
     }
 
     fn verify_strong(

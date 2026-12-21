@@ -588,8 +588,14 @@ def _resolve_db(ctx: Context) -> Tuple[str, bool]:
 
 
 def _db_size_bytes(db_path: str) -> int:
-    """Size of the database file on disk; 0 when there is no such file (`:memory:`)."""
-    return os.path.getsize(db_path) if os.path.exists(db_path) else 0
+    """Size of the database file plus SQLite WAL/SHM sidecars on disk (#130)."""
+    if db_path == _MEMORY_DB:
+        return 0
+    total = 0
+    for candidate in (db_path, f"{db_path}-wal", f"{db_path}-shm"):
+        if os.path.exists(candidate):
+            total += os.path.getsize(candidate)
+    return total
 
 
 _NamespaceParam = Annotated[
@@ -736,9 +742,9 @@ async def memoire_reinforce(
 ) -> dict:
     """
     Reinforce one memory based on actual use; returns `reinforced`, which reports whether
-    feedback was recorded. A memory is reinforced at most once per server session.
-    For several memories with one verdict use memoire_batch_feedback; to record a failure
-    use memoire_penalize.
+    feedback was recorded. Deduplicated per session id (one reinforcement per memory per
+    session). For several memories with one verdict use memoire_batch_feedback; to record a
+    failure use memoire_penalize.
     """
     if memory_id < 1:
         return error_response("invalid_argument", "memory_id must be positive", memory_id=memory_id)
@@ -824,8 +830,7 @@ async def memoire_batch_feedback(
     event_id: Annotated[Optional[str], Field(description=(
         "Optional idempotency key for the failure path, at most 256 characters after "
         "trimming. Use one id per failed outcome so a retry is not counted twice. Ignored "
-        "when task_succeeded is true (reinforcement is deduplicated per server "
-        "session)."))] = None,
+        "when task_succeeded is true."))] = None,
 ) -> dict:
     """
     Apply one verdict to a set of memories used in a task: reinforce each if `task_succeeded`
@@ -1093,18 +1098,19 @@ async def memoire_resolve_conflicts(
     """
     Run contradiction resolution for one memory; a detected conflict can hide one of the two
     memories from default recall (an operator can restore it with memoire_unquarantine, which
-    needs MEMOIRE_ENABLE_ADMIN_TOOLS=1). It returns `resolved=true` whenever the call
-    completes, even if the id does not exist or the memory has neutral polarity and nothing
-    was checked. This already runs when a memory is stored, so use it only to re-check an
-    existing memory.
+    needs MEMOIRE_ENABLE_ADMIN_TOOLS=1). Returns the engine's actual `resolved` result
+    (false when the id does not exist or neutral polarity skips the check, #121).
     """
     if memory_id < 1:
         return error_response("invalid_argument", "memory_id must be positive", memory_id=memory_id)
 
     try:
-        await run_memoire_async(ctx, lambda memoire: memoire.resolve_contradictions(
-            memory_id), namespace=namespace)
-        return ok_response(memory_id=memory_id, resolved=True)
+        resolved = await run_memoire_async(
+            ctx,
+            lambda memoire: bool(memoire.resolve_contradictions(memory_id)),
+            namespace=namespace,
+        )
+        return ok_response(memory_id=memory_id, resolved=resolved)
     except Exception as e:
         logger.exception(
             "event=memoire_resolve_conflicts_failed memory_id=%s", memory_id)

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { access, readFile } from 'fs/promises';
+import { access, open, stat } from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { guardResponse } from '@/lib/guardResponse';
@@ -85,8 +85,25 @@ async function discoverDbPaths(): Promise<string[]> {
   const logExists = await access(logPath).then(() => true).catch(() => false);
   if (logExists) {
     try {
-      const content = await readFile(logPath, 'utf8');
+      const MAX_TAIL_BYTES = 2 * 1024 * 1024;
+      const st = await stat(logPath);
+      const start = Math.max(0, st.size - MAX_TAIL_BYTES);
+      const length = st.size - start;
+      let content = '';
+      if (length > 0) {
+        const fh = await open(logPath, 'r');
+        try {
+          const buf = Buffer.alloc(length);
+          const { bytesRead } = await fh.read(buf, 0, length, start);
+          content = buf.subarray(0, bytesRead).toString('utf8');
+        } finally {
+          await fh.close();
+        }
+      }
       const lines = content.split('\n');
+      if (start > 0 && lines.length > 0) {
+        lines.shift();
+      }
       for (const line of lines) {
         if (line.trim()) {
           try {
@@ -136,7 +153,8 @@ export async function GET(req: NextRequest) {
       try {
         const dbExists = await access(dbPath).then(() => true).catch(() => false);
         if (dbExists) {
-          const params = new URLSearchParams({ db: dbPath, ns: 'default' });
+          const nsParam = req.nextUrl.searchParams.get('ns')?.trim() || 'default';
+          const params = new URLSearchParams({ db: dbPath, ns: nsParam });
 
           const [exportRes, infoRes] = await Promise.all([
             fetch(`${MEMOIRE_SERVER}/export?${params}`, { headers: serverHeaders(false) }),
