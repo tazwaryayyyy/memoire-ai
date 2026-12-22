@@ -1,5 +1,6 @@
 import argparse
 import functools
+import importlib.metadata
 import inspect
 import json
 import logging
@@ -381,6 +382,14 @@ def model_loaded_in_process() -> bool:
     Reading the length of a dict is safe without the lock.
     """
     return len(_memoire_instances) > 0
+
+
+def _dist_version(dist_name: str, module_fallback: Any = None) -> Optional[str]:
+    """Read package version from metadata without locks, DB access, or model loading."""
+    try:
+        return importlib.metadata.version(dist_name)
+    except importlib.metadata.PackageNotFoundError:
+        return getattr(module_fallback, "__version__", None) if module_fallback is not None else None
 
 
 _DRIVE_HOST_RE = re.compile(r"^[A-Za-z]:$")
@@ -1074,13 +1083,16 @@ def memoire_health() -> dict:
     """
     Check that the MCP server can import the native Memoire extension, and report
     `model_loaded_in_process`: whether this server process has built a memory handle and so
-    loaded the embedding model. It never opens a database, loads the model or downloads it.
-    For the database path and memory counts use memoire_status.
+    loaded the embedding model, along with `server_version` and `engine_version`. It never
+    opens a database, loads the model or downloads it. For the database path and memory
+    counts use memoire_status.
     """
     response = startup_health_check()
     if response["ok"]:
         response["native_extension_available"] = True
         response["model_loaded_in_process"] = model_loaded_in_process()
+        response["server_version"] = _dist_version("memoire-mcp")
+        response["engine_version"] = _dist_version("memoire-engine", memoire_engine)
     else:
         response["error"]["details"]["native_extension_available"] = False
     return response

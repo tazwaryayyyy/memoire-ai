@@ -837,7 +837,7 @@ impl Memoire {
     /// Retrieves `top_k * 3` candidates (min 20) then reranks using MMR so
     /// near-duplicate chunks do not dominate the top-k slots.
     ///
-    /// `mmr_lambda = 1.0` â†’ identical to `recall` (pure relevance).
+    /// `mmr_lambda = 1.0` -> pure query cosine similarity (may differ from `recall`, which blends cosine, trust, and recency).
     /// `mmr_lambda = 0.5` (default) â†’ balanced relevance/diversity.
     pub fn recall_mmr(&self, query: &str, top_k: usize, mmr_lambda: f32) -> Result<Vec<Memory>> {
         if self.store.count()? == 0 {

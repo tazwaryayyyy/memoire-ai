@@ -315,10 +315,10 @@ See [`SECURITY.md`](SECURITY.md) for the threat model.
 
 ## 17. How to contribute feedback
 
-Post in [GitHub Discussions](https://github.com/tazwaryayyyy/memoire-ai/discussions), and open an
-issue (section 15) for anything reproducible. At the time of writing there is no pinned testing
-thread, so start a new discussion and put `0.2.1` and your platform and client in the title. There is
-**no Discord server** and no other chat channel.
+Post in the [v0.2.1 Alpha Testing discussion](https://github.com/tazwaryayyyy/memoire-ai/discussions/37)
+(or browse [GitHub Discussions](https://github.com/tazwaryayyyy/memoire-ai/discussions)), and open an
+issue (section 15) for anything reproducible. There is **no Discord server** and no other chat
+channel.
 
 Useful reports state the platform, client and client version, exact commands and config (redacted),
 what you expected, what happened, and whether you ran `--warmup` with the same cache settings as the

@@ -873,6 +873,8 @@ def test_health_tool_reports_extension_and_model_state_without_building_a_handle
     assert response["status"] == "ready"
     assert response["native_extension_available"] is True
     assert response["model_loaded_in_process"] is False
+    assert response["server_version"] is None or isinstance(response["server_version"], str)
+    assert response["engine_version"] is None or isinstance(response["engine_version"], str)
     assert FakeMemoire.instances == []
 
     # A cached handle means a constructed Memoire, which means the model is loaded.
