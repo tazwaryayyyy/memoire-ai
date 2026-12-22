@@ -160,3 +160,32 @@ fn snapshot_without_memories_list_is_rejected() {
         .import_namespace(&json!({ "memories": "nope" }))
         .is_err());
 }
+
+#[test]
+fn preserve_bounded_preserves_failure_count_and_quarantine_state() {
+    let m = fresh();
+    let snap = snapshot(json!({
+        "trust_ema": 0.25,
+        "reinforcement_count": 1,
+        "failure_count": 5,
+        "importance_base": 0.5,
+        "confidence": 0.5,
+        "created_at": 1_700_000_000_i64,
+    }));
+    assert_eq!(
+        m.import_namespace_with(&snap, ImportTrust::PreserveBounded)
+            .unwrap(),
+        1
+    );
+
+    assert!(
+        m.recall(QUERY, 1).unwrap().is_empty(),
+        "imported failures must quarantine instead of laundering"
+    );
+    let full = m.export_namespace_full().unwrap();
+    assert_eq!(full["memoire_export_version"], 1);
+    let exported = full["memories"].as_array().unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0]["failure_count"], 5);
+    assert_eq!(exported[0]["store_state"], "quarantined");
+}

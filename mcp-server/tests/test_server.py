@@ -873,6 +873,8 @@ def test_health_tool_reports_extension_and_model_state_without_building_a_handle
     assert response["status"] == "ready"
     assert response["native_extension_available"] is True
     assert response["model_loaded_in_process"] is False
+    assert response["server_version"] is None or isinstance(response["server_version"], str)
+    assert response["engine_version"] is None or isinstance(response["engine_version"], str)
     assert FakeMemoire.instances == []
 
     # A cached handle means a constructed Memoire, which means the model is loaded.
@@ -1432,8 +1434,8 @@ def test_documented_caveats_stay_in_the_descriptions():
     assert "created" in specs["memoire_status"]["description"]
     assert "wrong path" in specs["memoire_status"]["description"]
     assert "exists" in specs["memoire_count"]["description"]
-    # resolved=true does not mean a conflict was found, or even that the id exists.
-    assert "even if the id does not exist" in specs["memoire_resolve_conflicts"]["description"]
+    # resolved reflects the engine's actual boolean return value.
+    assert "false when the id does not exist" in specs["memoire_resolve_conflicts"]["description"]
     # Export must not be a dead end when the admin tools are off.
     assert "MEMOIRE_ENABLE_ADMIN_TOOLS=1" in specs["memoire_export"]["description"]
     assert "MEMOIRE_ENABLE_ADMIN_TOOLS=1" in specs["memoire_import"]["description"]
@@ -1832,6 +1834,38 @@ def test_status_reports_the_size_of_an_existing_database():
     assert response["exists"] is True
     assert response["db_size_bytes"] == 123
     assert response["total_memories"] == 2
+
+
+def test_db_size_bytes_includes_wal_and_shm_sidecars(workspace_tmp):
+    db_path = _create_db_file()
+    db_path.write_bytes(b"a" * 100)
+    (workspace_tmp / "memoire.db-wal").write_bytes(b"b" * 40)
+    (workspace_tmp / "memoire.db-shm").write_bytes(b"c" * 16)
+
+    assert server._db_size_bytes(str(db_path)) == 156
+
+
+def test_resolve_conflicts_returns_false_when_engine_reports_false():
+    called = []
+
+    class _FalseResolveMemoire(FakeMemoire):
+        def resolve_contradictions(self, memory_id):
+            called.append(memory_id)
+            return False
+
+    server._memoire_instances.clear()
+    original = server.Memoire
+    server.Memoire = _FalseResolveMemoire
+    try:
+        response = tools.memoire_resolve_conflicts(999, SimpleNamespace())
+    finally:
+        server.Memoire = original
+        server._memoire_instances.clear()
+
+    assert called == [999]
+    assert response["ok"] is True
+    assert response["memory_id"] == 999
+    assert response["resolved"] is False
 
 
 def test_status_opens_exactly_the_path_it_checked(monkeypatch, workspace_tmp):

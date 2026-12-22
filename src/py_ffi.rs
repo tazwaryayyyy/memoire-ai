@@ -425,10 +425,19 @@ impl PyMemoire {
 
     fn resolve_contradictions(&self, py: Python<'_>, memory_id: i64) -> PyResult<bool> {
         self.with_inner(py, "resolve_contradictions", |m| {
-            m.store
-                .resolve_contradictions_for_id(memory_id)
+            let report = m
+                .resolve_contradictions_detailed(memory_id)
                 .map_err(err_msg)?;
-            Ok(true)
+            Ok(report.memory_exists && report.skipped_reason.is_none())
+        })
+    }
+
+    fn resolve_contradictions_detailed(&self, py: Python<'_>, memory_id: i64) -> PyResult<String> {
+        self.with_inner(py, "resolve_contradictions_detailed", |m| {
+            let report = m
+                .resolve_contradictions_detailed(memory_id)
+                .map_err(err_msg)?;
+            serde_json::to_string(&report).map_err(err_msg)
         })
     }
 

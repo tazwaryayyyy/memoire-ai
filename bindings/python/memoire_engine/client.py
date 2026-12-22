@@ -263,7 +263,7 @@ class Memoire:
         Args:
             query: Natural language question or keyword phrase.
             top_k: Maximum number of results to return (default 5).
-            mmr_lambda: ``1.0`` is pure relevance (same order as :meth:`recall`), ``0.0``
+            mmr_lambda: ``1.0`` is pure query cosine similarity (may differ from :meth:`recall`, which blends cosine, trust, and recency), ``0.0``
                 is pure diversity; default 0.5. Must be within [0.0, 1.0].
         """
         impl = self._native()
@@ -277,6 +277,22 @@ class Memoire:
             return impl.recall_mmr(query, top_k, mmr_lambda)
         except Exception as e:
             raise MemoireError(f"recall_mmr() failed: {e}") from e
+
+    def recall_reranked(self, query: str, top_k: int = 5) -> List[Memory]:
+        """
+        Recall with the optional cross-encoder reranking pass (#45).
+
+        Falls back to standard recall ordering when no reranker is configured.
+        """
+        impl = self._native()
+        if not isinstance(query, str):
+            raise TypeError(f"query must be str, got {type(query).__name__}")
+        if top_k < 1:
+            raise ValueError(f"top_k must be >= 1, got {top_k}")
+        try:
+            return impl.recall_reranked(query, top_k)
+        except Exception as e:
+            raise MemoireError(f"recall_reranked() failed: {e}") from e
 
     def reinforce_if_used(
         self,
@@ -419,6 +435,16 @@ class Memoire:
             return impl.resolve_contradictions(memory_id)
         except Exception as e:
             raise MemoireError(f"resolve_contradictions() failed: {e}") from e
+
+    def resolve_contradictions_detailed(self, memory_id: int) -> dict:
+        """
+        Resolve contradictions for a specific memory id and return the detailed JSON report.
+        """
+        impl = self._native()
+        try:
+            return json.loads(impl.resolve_contradictions_detailed(memory_id))
+        except Exception as e:
+            raise MemoireError(f"resolve_contradictions_detailed() failed: {e}") from e
 
     def count(self) -> int:
         """Total number of stored memory chunks."""

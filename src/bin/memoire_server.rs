@@ -54,7 +54,7 @@ const MAX_TOP_K: usize = 100;
 const MAX_PENALIZE_IDS: usize = 100;
 const MAX_IMPORT_MEMORIES: usize = 1000;
 const MAX_NS_BYTES: usize = 128;
-/// Each open (db, namespace) pair holds its own embedder; bound how many exist.
+/// Bound how many open (db, namespace) handles exist (they share the default embedder).
 const DEFAULT_MAX_INSTANCES: usize = 16;
 
 // ─── Configuration ────────────────────────────────────────────────────────────

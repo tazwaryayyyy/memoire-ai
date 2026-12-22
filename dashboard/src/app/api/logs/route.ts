@@ -15,8 +15,27 @@ export async function GET(req: Request) {
       return NextResponse.json({ logs: [] });
     }
 
-    const content = fs.readFileSync(logPath, 'utf8');
+    const MAX_TAIL_BYTES = 2 * 1024 * 1024;
+    const stat = fs.statSync(logPath);
+    const start = Math.max(0, stat.size - MAX_TAIL_BYTES);
+    const length = stat.size - start;
+    if (length <= 0) {
+      return NextResponse.json({ logs: [] });
+    }
+    const fd = fs.openSync(logPath, 'r');
+    let content = '';
+    try {
+      const buf = Buffer.alloc(length);
+      const bytesRead = fs.readSync(fd, buf, 0, length, start);
+      content = buf.subarray(0, bytesRead).toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
     const lines = content.split('\n');
+    // Drop the possibly truncated first line when reading from an offset.
+    if (start > 0 && lines.length > 0) {
+      lines.shift();
+    }
     const logs = [];
 
     // Parse lines from last to first

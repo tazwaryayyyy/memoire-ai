@@ -6,6 +6,7 @@ access to download the embedding model):
     cd bindings/python && maturin develop --release
     pytest tests/ -v
 """
+import json
 import sqlite3
 import struct
 import threading
@@ -691,3 +692,48 @@ class TestReleasesTheGil:
         assert not [t for t in threads if t.is_alive()], "threads deadlocked"
         assert errors == []
         assert handle.count() == 40
+
+
+# ─── wrapper unit tests (no native build required) ───────────────────────────
+
+class TestWrapperMethods:
+    @staticmethod
+    def _stub_client(impl):
+        client = Memoire.__new__(Memoire)
+        client._impl = impl
+        return client
+
+    def test_recall_reranked_validates_and_forwards(self):
+        calls = []
+
+        class _Stub:
+            def recall_reranked(self, query, top_k):
+                calls.append((query, top_k))
+                return ["ok"]
+
+        client = self._stub_client(_Stub())
+        assert client.recall_reranked("timeout", 3) == ["ok"]
+        assert calls == [("timeout", 3)]
+
+        with pytest.raises(TypeError):
+            client.recall_reranked(123, 3)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            client.recall_reranked("timeout", 0)
+
+    def test_resolve_contradictions_detailed_parses_json_report(self):
+        class _Stub:
+            def resolve_contradictions_detailed(self, memory_id):
+                return json.dumps({
+                    "memory_exists": True,
+                    "skipped_reason": None,
+                    "pairs_evaluated": 2,
+                    "confirmed_conflicts": 1,
+                    "quarantined_ids": [memory_id],
+                    "superseded_ids": [],
+                })
+
+        client = self._stub_client(_Stub())
+        report = client.resolve_contradictions_detailed(7)
+        assert report["memory_exists"] is True
+        assert report["pairs_evaluated"] == 2
+        assert report["quarantined_ids"] == [7]

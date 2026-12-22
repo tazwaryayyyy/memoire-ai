@@ -17,6 +17,17 @@ use crate::quality::{
     OnnxNliChecker, Polarity, QualityMeta, ScoringConfig, FOLLOW_THRESHOLD, POLICY_TRUST_EPS,
 };
 
+/// Structured result of contradiction resolution (fixes `#121`, Bug N12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConflictResolutionReport {
+    pub memory_exists: bool,
+    pub skipped_reason: Option<String>,
+    pub pairs_evaluated: usize,
+    pub confirmed_conflicts: usize,
+    pub quarantined_ids: Vec<i64>,
+    pub superseded_ids: Vec<i64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Memory {
     pub id: i64,
@@ -271,7 +282,8 @@ const SCHEMA: &str = "
         trust_samples INTEGER NOT NULL DEFAULT 0,
         trust_last_session_id TEXT,
         ingestion_driver TEXT,
-        last_used_at  INTEGER
+        last_used_at  INTEGER,
+        archived_at   INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_memories_created_at
         ON memories (created_at DESC);
@@ -537,6 +549,10 @@ struct ListingRow {
     state: String,
     failures: i64,
     last_accessed_at: Option<i64>,
+    trust_variance: f64,
+    trust_samples: i64,
+    trust_last_session_id: Option<String>,
+    ingestion_driver: String,
 }
 
 fn listing_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ListingRow> {
@@ -548,6 +564,12 @@ fn listing_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ListingRow> {
         state: row.get(4)?,
         failures: row.get(5)?,
         last_accessed_at: row.get(6)?,
+        trust_variance: row.get(7)?,
+        trust_samples: row.get(8)?,
+        trust_last_session_id: row.get(9)?,
+        ingestion_driver: row
+            .get::<_, Option<String>>(10)?
+            .unwrap_or_else(|| "Unknown".to_string()),
     })
 }
 
@@ -565,12 +587,12 @@ fn listing_memory(row: ListingRow, now: i64, decay_rate: f32) -> Memory {
         content: row.content,
         score: 1.0,
         trust,
-        trust_variance: 0.0,
-        trust_samples: 0,
-        trust_last_session_id: None,
+        trust_variance: row.trust_variance,
+        trust_samples: row.trust_samples,
+        trust_last_session_id: row.trust_last_session_id,
         effective_weight: 0.5,
         reinforcement_count: row.successes,
-        ingestion_driver: "Unknown".to_string(),
+        ingestion_driver: row.ingestion_driver,
         uncertainty: trust_uncertainty(row.successes, row.failures),
         state: row.state,
         exposure: exposure.to_string(),
@@ -721,15 +743,6 @@ impl Store {
             std::thread::sleep(busy_backoff(attempt));
             attempt += 1;
         }
-    }
-
-    /// Metadata-only write (e.g. `last_used_at`): nothing cached depends on it, so
-    /// self-writes patch nothing. External commits are still detected and invalidate.
-    fn with_metadata_write_connection(
-        &self,
-        mut operation: impl FnMut(&Connection) -> Result<()>,
-    ) -> Result<()> {
-        self.with_write_connection(|conn| operation(conn), |_, _| {})
     }
 
     /// Reload the dedup set after an invalidation. The query runs under the coherence
@@ -1607,6 +1620,17 @@ impl Store {
         self.search_filtered(query_vec, top_k, include_hidden, None)
     }
 
+    /// Search returning `(Memory, raw_cosine)` so explanations report pure cosine
+    /// similarity without double-counting trust (fixes `#47–#49, #118–#120`, Bug N6).
+    pub fn search_with_raw_cos(
+        &self,
+        query_vec: &[f32],
+        top_k: usize,
+        include_hidden: bool,
+    ) -> Result<Vec<(Memory, f32)>> {
+        self.search_filtered_with_cos(query_vec, top_k, include_hidden, None)
+    }
+
     /// [`Store::search`] with an optional `created_at >= min_created_at` filter applied
     /// *before* the trial cap and before `last_used_at` is written, so rows the filter
     /// removes neither occupy a trial slot nor have their usage timestamp bumped.
@@ -1617,6 +1641,20 @@ impl Store {
         include_hidden: bool,
         min_created_at: Option<i64>,
     ) -> Result<Vec<Memory>> {
+        Ok(self
+            .search_filtered_with_cos(query_vec, top_k, include_hidden, min_created_at)?
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect())
+    }
+
+    fn search_filtered_with_cos(
+        &self,
+        query_vec: &[f32],
+        top_k: usize,
+        include_hidden: bool,
+        min_created_at: Option<i64>,
+    ) -> Result<Vec<(Memory, f32)>> {
         self.refresh_external_state()?;
         if top_k == 0 {
             return Ok(vec![]);
@@ -1629,6 +1667,9 @@ impl Store {
         else {
             return Ok(vec![]);
         };
+        if candidates.is_empty() {
+            return Ok(vec![]);
+        }
         let ns = self.namespace.clone();
 
         let now: i64 =
@@ -1641,90 +1682,113 @@ impl Store {
         } else {
             "store_state IN ('active', 'trial')"
         };
-        let query_str = format!(
-            "SELECT content, created_at,
-                    importance_base, reinforcement_count,
-                    store_state, contradiction_group,
-                    failure_count, last_accessed_at, last_used_at
-             FROM memories
-             WHERE id = ?1
-               AND namespace = ?2
-               AND archived = 0
-               AND superseded_by IS NULL
-               AND {}",
-            state_filter
-        );
 
-        let mut scored: Vec<Scored> = Vec::new();
-        for (id, sim) in &candidates {
-            let row = conn.query_row(&query_str, params![id, ns], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, f32>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, Option<i64>>(7)?,
-                    r.get::<_, Option<i64>>(8)?,
-                ))
-            });
-            let (
-                content,
-                created_at,
-                importance_base,
-                reinforcement_count,
-                store_state,
-                contradiction_group,
-                failure_count,
-                last_accessed_at,
-                last_used_at,
-            ) = match row {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
-            if min_created_at.is_some_and(|min| created_at < min) {
-                continue;
-            }
-
-            let age_days = ((now - created_at).max(0) as f32) / 86_400.0;
-            let weight = effective_weight(importance_base, age_days, reinforcement_count);
-            let trust = memory_trust(
-                reinforcement_count,
-                failure_count,
-                last_accessed_at.unwrap_or(created_at),
-                now,
-                self.config.decay_rate,
+        // Batch-fetch candidate rows with bound parameters (fixes Bug N11 N+1 loop & Bug N9).
+        let sim_by_id: HashMap<i64, f32> = candidates.iter().copied().collect();
+        let mut scored: Vec<Scored> = Vec::with_capacity(candidates.len());
+        for chunk in candidates.chunks(500) {
+            let ph = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let query_str = format!(
+                "SELECT id, content, created_at,
+                        importance_base, reinforcement_count,
+                        store_state, contradiction_group,
+                        failure_count, last_accessed_at, last_used_at,
+                        trust_variance, trust_samples, trust_last_session_id, ingestion_driver
+                 FROM memories
+                 WHERE namespace = ?1
+                   AND archived = 0
+                   AND superseded_by IS NULL
+                   AND {state_filter}
+                   AND id IN ({ph})"
             );
-            let final_score = 0.75 * sim + 0.20 * trust + 0.05 * recency_bonus(created_at, now);
-            let exposure = exposure_label(&store_state, reinforcement_count, failure_count, trust);
-
-            scored.push(Scored {
-                final_score,
-                sim: sim.clamp(0.0, 1.0),
-                trust,
-                unverified: reinforcement_count.saturating_add(failure_count) <= 0,
-                contradiction_group,
-                memory: Memory {
-                    id: *id,
+            let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            sql_params.push(rusqlite::types::Value::Text(ns.clone()));
+            for (cid, _) in chunk {
+                sql_params.push(rusqlite::types::Value::Integer(*cid));
+            }
+            let mut stmt = conn.prepare(&query_str)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, f32>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
+                    r.get::<_, f64>(10)?,
+                    r.get::<_, i64>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                    r.get::<_, Option<String>>(13)?,
+                ))
+            })?;
+            for row in rows {
+                let (
+                    id,
                     content,
-                    score: final_score.clamp(0.0, 1.0),
-                    trust,
-                    trust_variance: 0.0,
-                    trust_samples: 0,
-                    trust_last_session_id: None,
-                    effective_weight: weight,
-                    reinforcement_count,
-                    ingestion_driver: "Unknown".to_string(),
-                    uncertainty: trust_uncertainty(reinforcement_count, failure_count),
-                    state: store_state,
-                    exposure: exposure.to_string(),
                     created_at,
+                    importance_base,
+                    reinforcement_count,
+                    store_state,
+                    contradiction_group,
+                    failure_count,
+                    last_accessed_at,
                     last_used_at,
-                },
-            });
+                    trust_variance,
+                    trust_samples,
+                    trust_last_session_id,
+                    ingestion_driver,
+                ) = match row {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if min_created_at.is_some_and(|min| created_at < min) {
+                    continue;
+                }
+                let sim = sim_by_id.get(&id).copied().unwrap_or(0.0);
+                let age_days = ((now - created_at).max(0) as f32) / 86_400.0;
+                let weight = effective_weight(importance_base, age_days, reinforcement_count);
+                let trust = memory_trust(
+                    reinforcement_count,
+                    failure_count,
+                    last_accessed_at.unwrap_or(created_at),
+                    now,
+                    self.config.decay_rate,
+                );
+                let final_score = 0.75 * sim + 0.20 * trust + 0.05 * recency_bonus(created_at, now);
+                let exposure =
+                    exposure_label(&store_state, reinforcement_count, failure_count, trust);
+
+                scored.push(Scored {
+                    final_score,
+                    sim: sim.clamp(0.0, 1.0),
+                    trust,
+                    unverified: reinforcement_count.saturating_add(failure_count) <= 0,
+                    contradiction_group,
+                    memory: Memory {
+                        id,
+                        content,
+                        score: final_score.clamp(0.0, 1.0),
+                        trust,
+                        trust_variance,
+                        trust_samples,
+                        trust_last_session_id,
+                        effective_weight: weight,
+                        reinforcement_count,
+                        ingestion_driver: ingestion_driver.unwrap_or_else(|| "Unknown".to_string()),
+                        uncertainty: trust_uncertainty(reinforcement_count, failure_count),
+                        state: store_state,
+                        exposure: exposure.to_string(),
+                        created_at,
+                        last_used_at,
+                    },
+                });
+            }
         }
 
         scored.sort_by(|a, b| {
@@ -1763,28 +1827,48 @@ impl Store {
         } else {
             select_with_trial_cap(eligible, top_k, &self.config)
         };
-        let result: Vec<Memory> = selected.into_iter().map(|item| item.memory).collect();
+        let result: Vec<(Memory, f32)> = selected
+            .into_iter()
+            .map(|item| (item.memory, item.sim))
+            .collect();
 
         // Return the pooled read handle before the metadata write. In-memory stores
         // have `max_size(1)` and no monitor connection, so
-        // `with_metadata_write_connection` falls back to `self.pool.get()`; holding
+        // `with_write_connection` falls back to `self.pool.get()`; holding
         // `conn` here would block until r2d2's connection timeout.
         drop(conn);
 
-        // Update last_used_at for all returned memories in a single batch
+        // Update last_used_at with bound parameters inside one atomic transaction (Bug N9).
         if !result.is_empty() {
-            let ids: Vec<String> = result.iter().map(|m| m.id.to_string()).collect();
-            let placeholders = ids.join(",");
-            self.with_metadata_write_connection(|write_conn| {
-                write_conn.execute(
-                    &format!(
-                        "UPDATE memories SET last_used_at = ?1
-                         WHERE namespace = ?2 AND id IN ({placeholders})"
-                    ),
-                    params![now, ns],
-                )?;
-                Ok(())
-            })?;
+            let ids: Vec<i64> = result.iter().map(|(m, _)| m.id).collect();
+            self.with_write_connection(
+                |write_conn| {
+                    let tx =
+                        write_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    for chunk in ids.chunks(500) {
+                        let ph = std::iter::repeat_n("?", chunk.len())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let mut sql_params: Vec<rusqlite::types::Value> =
+                            Vec::with_capacity(chunk.len() + 2);
+                        sql_params.push(rusqlite::types::Value::Integer(now));
+                        sql_params.push(rusqlite::types::Value::Text(ns.clone()));
+                        for &cid in chunk {
+                            sql_params.push(rusqlite::types::Value::Integer(cid));
+                        }
+                        tx.execute(
+                            &format!(
+                                "UPDATE memories SET last_used_at = ?1
+                                 WHERE namespace = ?2 AND id IN ({ph})"
+                            ),
+                            rusqlite::params_from_iter(sql_params),
+                        )?;
+                    }
+                    tx.commit()?;
+                    Ok(())
+                },
+                |_, _| {},
+            )?;
         }
 
         Ok(result)
@@ -1952,7 +2036,8 @@ impl Store {
             let row = conn
                 .query_row(
                     "SELECT id, content, created_at, reinforcement_count, store_state,
-                            failure_count, last_accessed_at
+                            failure_count, last_accessed_at, trust_variance, trust_samples,
+                            trust_last_session_id, ingestion_driver
                      FROM memories
                      WHERE id = ?1 AND namespace = ?2 AND archived = 0
                        AND superseded_by IS NULL",
@@ -1992,9 +2077,27 @@ impl Store {
     /// The winner is decided by feedback evidence (`should_supersede`): the side with
     /// more demonstrated value wins and a tie goes to the newer memory.
     pub fn resolve_contradictions_for_id(&self, id: i64) -> Result<()> {
+        let _ = self.resolve_contradictions_detailed(id)?;
+        Ok(())
+    }
+
+    /// Detailed contradiction resolution returning structured status (fixes `#121`, Bug N12),
+    /// allowing neutral-polarity memories through when ONNX NLI is attached (`#103`),
+    /// using unbounded log-odds gravity with decayed trust and source authority (Bug N1),
+    /// and recording `archived_at` for archive grace-period enforcement (Bug N3).
+    pub fn resolve_contradictions_detailed(&self, id: i64) -> Result<ConflictResolutionReport> {
         self.refresh_external_state()?;
+        let mut report = ConflictResolutionReport {
+            memory_exists: false,
+            skipped_reason: None,
+            pairs_evaluated: 0,
+            confirmed_conflicts: 0,
+            quarantined_ids: Vec::new(),
+            superseded_ids: Vec::new(),
+        };
         if self.config.contradiction_mode == ContradictionMode::Off {
-            return Ok(());
+            report.skipped_reason = Some("contradiction_off".to_string());
+            return Ok(report);
         }
         let conn = self.pool.get()?;
         let mut inner = self.write_lock()?;
@@ -2002,7 +2105,7 @@ impl Store {
 
         let target_row = conn.query_row(
             "SELECT content, embedding, created_at, claim_value,
-                    reinforcement_count, failure_count
+                    reinforcement_count, failure_count, last_accessed_at
              FROM memories WHERE id = ?1 AND namespace = ?2 AND archived = 0",
             params![id, ns],
             |r| {
@@ -2013,25 +2116,46 @@ impl Store {
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, i64>(4)?,
                     r.get::<_, i64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
                 ))
             },
         );
 
-        let (new_content, new_blob, new_created_at, stored_polarity, new_rc, new_fc) =
-            match target_row {
-                Ok(v) => v,
-                Err(_) => return Ok(()),
-            };
+        let (
+            new_content,
+            new_blob,
+            new_created_at,
+            stored_polarity,
+            new_rc,
+            new_fc,
+            _new_last_accessed,
+        ) = match target_row {
+            Ok(v) => {
+                report.memory_exists = true;
+                v
+            }
+            Err(_) => {
+                report.skipped_reason = Some("memory_not_found".to_string());
+                return Ok(report);
+            }
+        };
 
         let new_emb = match blob_to_vec(&new_blob) {
             Some(v) => v,
-            None => return Ok(()),
+            None => {
+                report.skipped_reason = Some("invalid_embedding".to_string());
+                return Ok(report);
+            }
         };
+
+        let use_nli = self.config.contradiction_mode == ContradictionMode::Nli;
+        let has_onnx_nli = use_nli && self.nli_checker.has_model();
 
         let new_polarity_str =
             stored_polarity.unwrap_or_else(|| detect_polarity(&new_content).as_str().to_string());
-        if new_polarity_str == "neutral" {
-            return Ok(());
+        if new_polarity_str == "neutral" && !has_onnx_nli {
+            report.skipped_reason = Some("neutral_polarity".to_string());
+            return Ok(report);
         }
 
         let now: i64 =
@@ -2050,7 +2174,6 @@ impl Store {
         )?;
 
         // Build NLI checker once (zero-cost: stateless struct).
-        let use_nli = self.config.contradiction_mode == ContradictionMode::Nli;
         let nli_threshold = self.config.nli_cosine_threshold;
         let nli = self.nli_checker.clone();
 
@@ -2074,6 +2197,7 @@ impl Store {
                 None => continue,
             };
 
+            report.pairs_evaluated += 1;
             let (is_contradiction, heuristic_only) = if use_nli {
                 // NLI path: an installed model is authoritative; otherwise the lexical
                 // ensemble decides and its verdict is marked heuristic.
@@ -2110,15 +2234,26 @@ impl Store {
         }
 
         if contradictions.is_empty() {
-            return Ok(());
+            return Ok(report);
         }
+        report.confirmed_conflicts = contradictions.len();
 
         drop(stmt);
+
+        let new_trust = posterior_trust(new_rc, new_fc) as f64;
+        let new_age_days = ((now - new_created_at).max(0) as f64) / 86_400.0;
+        let incoming_gravity = compute_gravity_radius(new_trust, new_rc, new_age_days);
+
+        // Evaluate all rivals before mutating state so if `id` loses to any rival,
+        // it never leaves a weaker third row pointing to a dead `id` via `superseded_by`.
+        let mut stronger: Vec<(i64, bool, f64, i64)> = Vec::new();
+        let mut weaker: Vec<(i64, bool)> = Vec::new();
 
         for (other_id, heuristic_only) in contradictions {
             let existing = conn
                 .query_row(
-                    "SELECT reinforcement_count, failure_count, created_at FROM memories
+                    "SELECT reinforcement_count, failure_count, created_at
+                     FROM memories
                      WHERE id = ?1 AND namespace = ?2",
                     params![other_id, ns],
                     |r| {
@@ -2131,31 +2266,51 @@ impl Store {
                 )
                 .ok();
             let existing_gravity = existing
+                .as_ref()
                 .map(|(rc, fc, created)| {
-                    compute_gravity_radius(
-                        posterior_trust(rc, fc) as f64,
-                        rc,
-                        ((now - created).max(0) as f64) / 86_400.0,
-                    )
+                    let tr = posterior_trust(*rc, *fc) as f64;
+                    let age_days = ((now - *created).max(0) as f64) / 86_400.0;
+                    compute_gravity_radius(tr, *rc, age_days)
                 })
                 .unwrap_or(0.0);
-            let existing_created = existing.map(|(_, _, created)| created).unwrap_or(0);
-            let incoming_gravity = compute_gravity_radius(
-                posterior_trust(new_rc, new_fc) as f64,
-                new_rc,
-                ((now - new_created_at).max(0) as f64) / 86_400.0,
-            );
+            let existing_created = existing
+                .as_ref()
+                .map(|(_, _, created)| *created)
+                .unwrap_or(0);
             let should_replace = should_supersede(
                 incoming_gravity,
                 existing_gravity,
                 new_created_at >= existing_created,
             );
-            let (winner_id, loser_id) = if should_replace {
-                (id, other_id)
+            if should_replace {
+                weaker.push((other_id, heuristic_only));
             } else {
-                (other_id, id)
-            };
+                stronger.push((other_id, heuristic_only, existing_gravity, existing_created));
+            }
+        }
 
+        let resolutions: Vec<(i64, i64, bool)> = if !stronger.is_empty() {
+            // Prefer authoritative (non-heuristic) stronger rivals over lexical ones,
+            // then highest gravity, then newest created_at, then highest id.
+            let best = stronger.into_iter().max_by(|a, b| {
+                (!a.1)
+                    .cmp(&(!b.1))
+                    .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            match best {
+                Some((winner_id, heuristic_only, _, _)) => vec![(winner_id, id, heuristic_only)],
+                None => Vec::new(),
+            }
+        } else {
+            weaker
+                .into_iter()
+                .map(|(other_id, heuristic_only)| (id, other_id, heuristic_only))
+                .collect()
+        };
+
+        for (winner_id, loser_id, heuristic_only) in resolutions {
             if heuristic_only {
                 // Lexical verdicts are guesses: hide the loser but keep it recoverable.
                 conn.execute(
@@ -2166,6 +2321,7 @@ impl Store {
                 if inner.embedding_cache_loaded {
                     inner.set_hidden(loser_id, true);
                 }
+                report.quarantined_ids.push(loser_id);
                 log::debug!(
                     "contradiction (lexical): winner={winner_id} loser={loser_id} quarantined"
                 );
@@ -2174,15 +2330,17 @@ impl Store {
 
             let group = winner_id.to_string();
             conn.execute(
-                "UPDATE memories SET superseded_by = ?1, archived = 1, contradiction_group = ?2
+                "UPDATE memories
+                 SET superseded_by = ?1, archived = 1, archived_at = ?5, contradiction_group = ?2
                  WHERE id = ?3 AND namespace = ?4",
-                params![winner_id, group, loser_id, ns],
+                params![winner_id, group, loser_id, ns, now],
             )?;
             // Do NOT set contradiction_group on the winner. The loser already points to the
             // winner via superseded_by. Setting contradiction_group on the winner would put
             // it into the weak-group deduplication filter in search(), which suppresses
             // memories whose best-survivor trust < 0.40, incorrectly hiding the winner.
             inner.remove_from_cache(loser_id);
+            report.superseded_ids.push(loser_id);
             log::debug!(
                 "contradiction resolved ({}): winner={winner_id} loser={loser_id} group={group}",
                 if use_nli { "nli" } else { "polarity" }
@@ -2191,7 +2349,7 @@ impl Store {
 
         drop(inner);
         self.after_unmonitored_write()?;
-        Ok(())
+        Ok(report)
     }
 
     /// Archive superseded rows and prune stale ones. Strictly scoped to
@@ -2213,18 +2371,20 @@ impl Store {
                 // `superseded_by IS NOT NULL`), so archiving them patches nothing.
                 tx.execute(
                     "UPDATE memories
-                     SET archived = 1
+                     SET archived = 1, archived_at = COALESCE(archived_at, strftime('%s', 'now'))
                      WHERE namespace = ?1
                        AND superseded_by IS NOT NULL
                        AND archived = 0",
                     params![ns],
                 )?;
                 let to_delete: Vec<(i64, String)> = {
+                    // Use archived_at (not created_at) so old superseded rows keep a real
+                    // grace period before deletion (fixes Bug N3, #115, #148).
                     let mut stmt = tx.prepare(
                         "SELECT id, fingerprint FROM memories
                          WHERE namespace = ?1
                            AND archived = 1
-                           AND (strftime('%s', 'now') - created_at) > 7 * 86400
+                           AND (strftime('%s', 'now') - COALESCE(archived_at, created_at)) > 7 * 86400
                          UNION ALL
                          SELECT id, fingerprint FROM memories
                          WHERE namespace = ?1
@@ -2282,14 +2442,21 @@ impl Store {
 
         let mut stmt = conn.prepare(
             "SELECT id, content, created_at, reinforcement_count, store_state,
-                    failure_count, last_accessed_at
+                    failure_count, last_accessed_at, trust_variance, trust_samples,
+                    trust_last_session_id, ingestion_driver
              FROM memories WHERE namespace = ?1 ORDER BY created_at DESC",
         )?;
 
         let decay_rate = self.config.decay_rate;
         let rows = stmt
             .query_map(rusqlite::params![ns], listing_row)?
-            .filter_map(|r| r.ok())
+            .filter_map(|r| match r {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    log::warn!("Store::all skipped unreadable row in namespace '{ns}': {e}");
+                    None
+                }
+            })
             .map(|row| listing_memory(row, now, decay_rate))
             .collect();
         Ok(rows)
@@ -2305,7 +2472,8 @@ impl Store {
         let decay_rate = self.config.decay_rate;
         let mut stmt = conn.prepare(
             "SELECT id, content, created_at, reinforcement_count, store_state,
-                    failure_count, last_accessed_at
+                    failure_count, last_accessed_at, trust_variance, trust_samples,
+                    trust_last_session_id, ingestion_driver
              FROM memories
              WHERE namespace = ?1 AND archived = 0 AND superseded_by IS NULL
                AND store_state IN ('active', 'trial')
@@ -2313,7 +2481,15 @@ impl Store {
         )?;
         let rows: Vec<Memory> = stmt
             .query_map(params![ns, limit as i64], listing_row)?
-            .filter_map(|r| r.ok())
+            .filter_map(|r| match r {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    log::warn!(
+                        "Store::sample_namespace skipped unreadable row in namespace '{ns}': {e}"
+                    );
+                    None
+                }
+            })
             .map(|row| listing_memory(row, now, decay_rate))
             .collect();
         Ok(rows)
@@ -2394,13 +2570,29 @@ impl Store {
     }
 
     pub fn export_namespace(&self) -> Result<serde_json::Value> {
+        self.export_namespace_inner(false)
+    }
+
+    /// Full backup export including quarantined rows and their failure history (`#129`).
+    pub fn export_namespace_full(&self) -> Result<serde_json::Value> {
+        self.export_namespace_inner(true)
+    }
+
+    fn export_namespace_inner(&self, include_quarantined: bool) -> Result<serde_json::Value> {
         self.refresh_external_state()?;
         let conn = self.pool.get()?;
-        let mut stmt = conn.prepare(
-            "SELECT content, trust_ema, reinforcement_count, importance_base, confidence, created_at
+        let sql = if include_quarantined {
+            "SELECT content, trust_ema, reinforcement_count, failure_count, importance_base,
+                    confidence, created_at, store_state, source_kind
+             FROM memories
+             WHERE namespace = ?1 AND archived = 0"
+        } else {
+            "SELECT content, trust_ema, reinforcement_count, failure_count, importance_base,
+                    confidence, created_at, store_state, source_kind
              FROM memories
              WHERE namespace = ?1 AND archived = 0 AND store_state != 'quarantined'"
-        )?;
+        };
+        let mut stmt = conn.prepare(sql)?;
 
         let ns = &self.namespace;
         let memories: Vec<serde_json::Value> = stmt
@@ -2408,31 +2600,35 @@ impl Store {
                 let content: String = r.get(0)?;
                 let trust_ema: Option<f32> = r.get(1)?;
                 let reinforcement_count: i64 = r.get(2)?;
-                let importance_base: f32 = r.get(3)?;
-                let confidence: f32 = r.get(4)?;
-                let created_at: i64 = r.get(5)?;
+                let failure_count: i64 = r.get(3)?;
+                let importance_base: f32 = r.get(4)?;
+                let confidence: f32 = r.get(5)?;
+                let created_at: i64 = r.get(6)?;
+                let store_state: String = r.get(7)?;
+                let source_kind: String = r.get(8)?;
 
                 Ok(serde_json::json!({
                     "content": content,
                     "trust_ema": trust_ema,
                     "reinforcement_count": reinforcement_count,
+                    "failure_count": failure_count,
                     "importance_base": importance_base,
                     "confidence": confidence,
                     "created_at": created_at,
+                    "store_state": store_state,
+                    "source_kind": source_kind,
                 }))
             })?
             .filter_map(|r| r.ok())
             .collect();
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now = now_ts();
 
         Ok(serde_json::json!({
             "memoire_export_version": 1,
             "namespace": ns,
             "exported_at": now,
+            "include_quarantined": include_quarantined,
             "memories": memories,
         }))
     }
@@ -2452,14 +2648,35 @@ impl Store {
         confidence: f32,
         created_at: Option<i64>,
     ) -> Result<()> {
+        self.update_imported_metadata_with_failures(
+            ids,
+            trust_ema,
+            reinforcement_count,
+            0,
+            importance_base,
+            confidence,
+            created_at,
+        )
+    }
+
+    /// Preserve `failure_count` across trusted backup imports so export/import never
+    /// launders negative feedback into higher trust (fixes Bug N2, `#124–#125`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_imported_metadata_with_failures(
+        &self,
+        ids: &[i64],
+        trust_ema: Option<f32>,
+        reinforcement_count: i64,
+        failure_count: i64,
+        importance_base: f32,
+        confidence: f32,
+        created_at: Option<i64>,
+    ) -> Result<()> {
         self.refresh_external_state()?;
         if ids.is_empty() {
             return Ok(());
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
+        let now = now_ts();
         let unit = |v: f32| {
             if v.is_finite() {
                 v.clamp(0.0, 1.0)
@@ -2471,54 +2688,63 @@ impl Store {
             .filter(|t| t.is_finite())
             .map(|t| t.clamp(0.0, 1.0));
         let reinforcement_count = reinforcement_count.clamp(0, IMPORT_MAX_REINFORCEMENT);
+        let failure_count = failure_count.clamp(0, IMPORT_MAX_REINFORCEMENT);
         let importance_base = unit(importance_base);
         let confidence = unit(confidence);
         let created_at = created_at.map(|c| c.clamp(0, now));
-        // Live rows take the state their (imported) counts imply; hidden rows stay hidden
-        // and imported rows start with no failure evidence.
-        let live_state = derive_live_state(reinforcement_count, 0);
-        let placeholders = ids
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        // `COALESCE(?5, created_at)` keeps the existing value when no timestamp was
-        // supplied. Scoped to this namespace so ids owned by another tenant are
-        // never touched, whatever the caller passes in `ids`.
-        let query = format!(
-            "UPDATE memories
-             SET trust_ema = ?1, reinforcement_count = ?2, importance_base = ?3,
-                 confidence = ?4, created_at = COALESCE(?5, created_at),
-                 failure_count = 0,
-                 store_state = CASE WHEN store_state IN ('trial', 'active')
-                                    THEN ?7 ELSE store_state END
-             WHERE namespace = ?6 AND id IN ({placeholders})"
-        );
-        // Hidden states are left alone and trial <-> active stays live, so only the
-        // `verified` set (evidence = the imported success count) needs patching.
+        let live_state = derive_live_state(reinforcement_count, failure_count);
+        let has_evidence = reinforcement_count > 0 || failure_count > 0;
+        let is_quarantined = live_state == "quarantined";
         self.with_write_connection(
             |conn| {
-                conn.execute(
-                    &query,
-                    params![
-                        trust_ema,
-                        reinforcement_count,
-                        importance_base,
-                        confidence,
-                        created_at,
-                        self.namespace,
-                        live_state
-                    ],
-                )?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                for chunk in ids.chunks(500) {
+                    let ph = std::iter::repeat_n("?", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let query = format!(
+                        "UPDATE memories
+                         SET trust_ema = ?1, reinforcement_count = ?2, importance_base = ?3,
+                             confidence = ?4, created_at = COALESCE(?5, created_at),
+                             failure_count = ?6,
+                             store_state = CASE WHEN store_state IN ('trial', 'active')
+                                                THEN ?7 ELSE store_state END
+                         WHERE namespace = ?8 AND id IN ({ph})"
+                    );
+                    let mut sql_params: Vec<rusqlite::types::Value> =
+                        Vec::with_capacity(chunk.len() + 8);
+                    sql_params.push(match trust_ema {
+                        Some(v) => rusqlite::types::Value::Real(v as f64),
+                        None => rusqlite::types::Value::Null,
+                    });
+                    sql_params.push(rusqlite::types::Value::Integer(reinforcement_count));
+                    sql_params.push(rusqlite::types::Value::Real(importance_base as f64));
+                    sql_params.push(rusqlite::types::Value::Real(confidence as f64));
+                    sql_params.push(match created_at {
+                        Some(v) => rusqlite::types::Value::Integer(v),
+                        None => rusqlite::types::Value::Null,
+                    });
+                    sql_params.push(rusqlite::types::Value::Integer(failure_count));
+                    sql_params.push(rusqlite::types::Value::Text(live_state.to_string()));
+                    sql_params.push(rusqlite::types::Value::Text(self.namespace.clone()));
+                    for &cid in chunk {
+                        sql_params.push(rusqlite::types::Value::Integer(cid));
+                    }
+                    tx.execute(&query, rusqlite::params_from_iter(sql_params))?;
+                }
+                tx.commit()?;
                 Ok(())
             },
             |inner, _| {
                 if inner.embedding_cache_loaded {
                     for &id in ids {
-                        if reinforcement_count > 0 {
+                        if has_evidence {
                             inner.verified.insert(id);
                         } else {
                             inner.verified.remove(&id);
+                        }
+                        if is_quarantined {
+                            inner.set_hidden(id, true);
                         }
                     }
                 }
@@ -2536,7 +2762,7 @@ impl Store {
     pub fn mmr_rerank(
         &self,
         mut candidates: Vec<Memory>,
-        _query_embedding: &[f32],
+        query_embedding: &[f32],
         top_k: usize,
         lambda: f32,
     ) -> Vec<Memory> {
@@ -2548,9 +2774,6 @@ impl Store {
             return vec![];
         }
 
-        // We need per-candidate embeddings to compute similarity between candidates.
-        // Use the score field (which encodes cosine sim to query) as the relevance term,
-        // and do a second pass to compute inter-candidate similarity from the in-memory cache.
         let inner = match self.read_lock() {
             Ok(i) => i,
             Err(_) => {
@@ -2559,13 +2782,27 @@ impl Store {
             }
         };
 
-        let get_emb = |id: i64| -> Option<Vec<f32>> {
-            inner
-                .embedding_cache
-                .iter()
-                .find(|(cid, _)| *cid == id)
-                .map(|(_, e)| e.clone())
-        };
+        // O(1) index map replaces O(k^2 * N) linear cache scans and uses true cosine (Bug N5).
+        let emb_index: HashMap<i64, &[f32]> = inner
+            .embedding_cache
+            .iter()
+            .map(|(cid, e)| (*cid, e.as_slice()))
+            .collect();
+
+        let rel_by_id: HashMap<i64, f32> = candidates
+            .iter()
+            .map(|c| {
+                let rel = if !query_embedding.is_empty() {
+                    emb_index
+                        .get(&c.id)
+                        .map(|e| cosine_similarity(query_embedding, e).clamp(0.0, 1.0))
+                        .unwrap_or(c.score)
+                } else {
+                    c.score
+                };
+                (c.id, rel)
+            })
+            .collect();
 
         let mut selected: Vec<Memory> = Vec::with_capacity(top_k);
 
@@ -2574,14 +2811,14 @@ impl Store {
             let mut best_score = f32::NEG_INFINITY;
 
             for (i, cand) in candidates.iter().enumerate() {
-                let relevance = cand.score; // cosine to query, pre-computed
+                let relevance = rel_by_id.get(&cand.id).copied().unwrap_or(cand.score);
                 let max_sim_to_selected = if selected.is_empty() {
                     0.0_f32
                 } else {
                     selected
                         .iter()
-                        .map(|s| match (get_emb(cand.id), get_emb(s.id)) {
-                            (Some(e_c), Some(e_s)) => cosine_similarity(&e_c, &e_s),
+                        .map(|s| match (emb_index.get(&cand.id), emb_index.get(&s.id)) {
+                            (Some(e_c), Some(e_s)) => cosine_similarity(e_c, e_s),
                             _ => 0.0,
                         })
                         .fold(f32::NEG_INFINITY, f32::max)
@@ -2725,6 +2962,9 @@ impl Store {
         }
         if !has("last_used_at") {
             alter.push("ALTER TABLE memories ADD COLUMN last_used_at INTEGER;");
+        }
+        if !has("archived_at") {
+            alter.push("ALTER TABLE memories ADD COLUMN archived_at INTEGER;");
         }
 
         for sql in alter {
