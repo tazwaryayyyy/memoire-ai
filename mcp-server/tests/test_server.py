@@ -125,7 +125,16 @@ class FakeMemoire:
 
     def export_namespace(self) -> dict:
         return {"memoire_export_version": 1, "namespace": self.namespace,
-                "exported_at": 0, "memories": [{"content": m.content} for m in self.memories]}
+                "exported_at": 0, "include_quarantined": False,
+                "memories": [{"content": m.content, "store_state": m.state}
+                             for m in self.memories if m.state != "quarantined"]}
+
+    def export_namespace_full(self) -> dict:
+        return {"memoire_export_version": 1, "namespace": self.namespace,
+                "exported_at": 0, "include_quarantined": True,
+                "memories": [{"content": m.content, "store_state": m.state,
+                              "failure_count": 3 if m.state == "quarantined" else 0}
+                             for m in self.memories]}
 
     def import_namespace(self, snapshot: dict, preserve_trust: bool = False) -> int:
         self.imported.append((snapshot, preserve_trust))
@@ -480,10 +489,56 @@ def test_export_uses_standard_envelope_and_round_trips_into_import(monkeypatch):
 
     assert exported["ok"] is True and exported["error"] is None
     assert exported["snapshot"]["memoire_export_version"] == 1
+    assert exported["snapshot"]["include_quarantined"] is False
 
     imported = tools.memoire_import(exported["snapshot"], SimpleNamespace())
 
     assert imported == {"ok": True, "error": None, "imported": 2}
+
+
+def test_export_include_quarantined_uses_full_export_without_changing_default():
+    default_resp = tools.memoire_export(SimpleNamespace())
+    instance = FakeMemoire.instances[-1]
+    instance.memories.append(
+        FakeMemory(3, "Quarantined broken lesson",
+                   state="quarantined", trust=0.1, exposure="hidden")
+    )
+
+    normal = tools.memoire_export(SimpleNamespace(), include_quarantined=False)
+    assert default_resp["snapshot"]["include_quarantined"] is False
+    assert normal["ok"] is True
+    assert normal["snapshot"]["include_quarantined"] is False
+    assert len(normal["snapshot"]["memories"]) == 2
+
+    full = tools.memoire_export(SimpleNamespace(), include_quarantined=True)
+    assert full["ok"] is True
+    assert full["snapshot"]["include_quarantined"] is True
+    assert len(full["snapshot"]["memories"]) == 3
+    q_row = next(r for r in full["snapshot"]["memories"] if r["store_state"] == "quarantined")
+    assert q_row["failure_count"] == 3
+
+
+def test_export_include_quarantined_refuses_older_engine_without_fallback(monkeypatch):
+    class _LegacyMemoire:
+        def __init__(self, db_path: str, namespace: str = "default", **options) -> None:
+            self.export_calls = 0
+
+        def export_namespace(self) -> dict:
+            self.export_calls += 1
+            return {"memoire_export_version": 1, "memories": []}
+
+    legacy_instances = []
+
+    def _make_legacy(db_path: str, namespace: str = "default", **options):
+        inst = _LegacyMemoire(db_path, namespace, **options)
+        legacy_instances.append(inst)
+        return inst
+
+    monkeypatch.setattr(server, "Memoire", _make_legacy)
+    resp = tools.memoire_export(SimpleNamespace(), include_quarantined=True)
+    assert resp["ok"] is False
+    assert resp["error"]["code"] == "unsupported_by_engine"
+    assert legacy_instances and legacy_instances[-1].export_calls == 0
 
 
 def test_import_rejects_snapshot_without_memories_list(monkeypatch):
@@ -1273,7 +1328,7 @@ EXPECTED_SIGNATURES = {
     "memoire_forget": _ID_SIG,
     "memoire_count": _NS_SIG,
     "memoire_clear": _NS_SIG,
-    "memoire_export": _NS_SIG,
+    "memoire_export": [("ctx", _E), ("namespace", "default"), ("include_quarantined", False)],
     "memoire_import": [("snapshot", _E), ("ctx", _E), ("namespace", "default")],
     "memoire_unquarantine": _ID_SIG,
 }

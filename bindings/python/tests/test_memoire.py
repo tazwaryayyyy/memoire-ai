@@ -737,3 +737,42 @@ class TestWrapperMethods:
         assert report["memory_exists"] is True
         assert report["pairs_evaluated"] == 2
         assert report["quarantined_ids"] == [7]
+
+    def test_export_namespace_full_parses_json_and_checks_closed(self):
+        class _Stub:
+            def export_namespace_full(self):
+                return json.dumps({
+                    "memoire_export_version": 1,
+                    "namespace": "default",
+                    "include_quarantined": True,
+                    "memories": [{"content": "bad", "store_state": "quarantined", "failure_count": 3}],
+                })
+
+        client = self._stub_client(_Stub())
+        snap = client.export_namespace_full()
+        assert snap["include_quarantined"] is True
+        assert snap["memories"][0]["failure_count"] == 3
+
+        client.close()
+        with pytest.raises(MemoireError, match="closed"):
+            client.export_namespace_full()
+
+
+class TestExportNamespaceFull:
+    def test_includes_quarantined_rows_with_failure_count(self, m):
+        (bad,) = m.remember_ids("a harmful lesson that repeatedly fails")
+        m.remember_ids("a helpful lesson that stays live")
+        m.penalize_if_used([bad], 1.0)
+        m.penalize_if_used([bad], 1.0)
+
+        normal = m.export_namespace()
+        assert normal["include_quarantined"] is False
+        assert len(normal["memories"]) == 1
+
+        full = m.export_namespace_full()
+        assert full["memoire_export_version"] == 1
+        assert full["include_quarantined"] is True
+        assert len(full["memories"]) == 2
+        bad_row = next(r for r in full["memories"] if "harmful" in r["content"])
+        assert bad_row["store_state"] == "quarantined"
+        assert bad_row["failure_count"] == 2

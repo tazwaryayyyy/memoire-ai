@@ -400,6 +400,16 @@ impl PyMemoire {
         })
     }
 
+    /// Export non-archived memories including quarantined rows and `failure_count`.
+    /// Not a full database backup (excludes archived/superseded history,
+    /// `feedback_events`, `prototype_checkpoints`, and internal/decay/session fields).
+    fn export_namespace_full(&self, py: Python<'_>) -> PyResult<String> {
+        self.with_inner(py, "export_namespace_full", |m| {
+            let value = m.export_namespace_full().map_err(err_msg)?;
+            serde_json::to_string(&value).map_err(err_msg)
+        })
+    }
+
     /// `preserve_trust=False` (default) imports content only; `True` restores the
     /// snapshot's trust metadata within bounds. See `memoire::ImportTrust`.
     #[pyo3(signature = (snapshot_str, preserve_trust = false))]

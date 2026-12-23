@@ -1249,20 +1249,41 @@ async def memoire_unquarantine(
         return error_response("unquarantine_failed", str(e), memory_id=memory_id)
 
 
+_UNSUPPORTED_EXPORT_FULL = object()
+
+
 @mcp.tool(annotations=ToolAnnotations(
     readOnlyHint=True, openWorldHint=False))
 async def memoire_export(
     ctx: Context,
     namespace: _NamespaceParam = "default",
+    include_quarantined: Annotated[bool, Field(description=(
+        "Include quarantined non-archived memories and their failure_count for backup or "
+        "diagnostics (not normal agent context). Default false excludes quarantined rows."))] = False,
 ) -> dict:
     """
-    Export the namespace's non-archived memories (quarantined ones excluded) as a JSON
-    `snapshot`; it never changes data. Restoring a snapshot with memoire_import requires the
-    server to run with MEMOIRE_ENABLE_ADMIN_TOOLS=1, and import ignores the snapshot's trust
-    metadata.
+    Export the namespace's non-archived memories as a JSON `snapshot`; it never changes data.
+    Quarantined memories are excluded by default. Pass `include_quarantined=True` to include
+    quarantined non-archived rows and their `failure_count` for backup or diagnostics (not
+    normal agent context); archived/superseded history and `feedback_events` remain excluded.
+    Restoring a snapshot with memoire_import requires the server to run with
+    MEMOIRE_ENABLE_ADMIN_TOOLS=1, and import ignores the snapshot's trust metadata.
     """
     try:
-        snapshot = await run_memoire_async(ctx, lambda memoire: memoire.export_namespace(), namespace=namespace)
+        def op(memoire: Memoire) -> Any:
+            if include_quarantined:
+                if not hasattr(memoire, "export_namespace_full"):
+                    return _UNSUPPORTED_EXPORT_FULL
+                return memoire.export_namespace_full()
+            return memoire.export_namespace()
+
+        snapshot = await run_memoire_async(ctx, op, namespace=namespace)
+        if snapshot is _UNSUPPORTED_EXPORT_FULL:
+            return error_response(
+                "unsupported_by_engine",
+                "include_quarantined=True requires a memoire-engine build exposing "
+                "export_namespace_full().",
+            )
         return ok_response(snapshot=snapshot)
     except Exception as e:
         logger.exception("event=memoire_export_failed")
