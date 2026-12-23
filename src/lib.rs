@@ -437,6 +437,20 @@ impl Memoire {
     /// row (cosine >= 0.92, no contradiction, from a different ingest call than the row)
     /// promotes that row to `trial` and returns its id instead of inserting a duplicate.
     pub fn remember_with_source(&self, content: &str, source_kind: &str) -> Result<Vec<i64>> {
+        let rows = self.ingest_with_source(content, source_kind, false, false, None)?;
+        let ids: Vec<i64> = rows.into_iter().map(|(id, _)| id).collect();
+        log::debug!("remember(): stored ids: {:?}", ids);
+        Ok(ids)
+    }
+
+    fn ingest_with_source(
+        &self,
+        content: &str,
+        source_kind: &str,
+        skip_corroboration: bool,
+        defer_contradictions: bool,
+        imported: Option<&store::ImportedMetadata>,
+    ) -> Result<Vec<(i64, String)>> {
         let chunks = chunk_text(content, &self.chunker_config);
         if chunks.is_empty() {
             log::warn!("remember() called with empty input â€” nothing stored.");
@@ -465,15 +479,19 @@ impl Memoire {
             .embed(to_embed)
             .map_err(MemoireError::Embedding)?;
 
-        let mut ids = Vec::with_capacity(pending.len());
+        let mut inserted: Vec<(i64, String)> = Vec::with_capacity(pending.len());
+        let mut seen_ids: Vec<i64> = Vec::with_capacity(pending.len());
         for ((chunk, _fp), embedding) in pending.iter().zip(embeddings.iter()) {
             // Quality-gated admission hides low-scoring chunks as `shadow`. A later,
             // independent restatement of one corroborates it: promote the hidden row to
             // `trial` instead of inserting a duplicate. Not evidence of usefulness, so no
             // reinforcement is recorded; the promoted id is returned in place of a new one.
-            if self.store.config.admission == AdmissionMode::QualityGate {
-                if let Some(existing) = self.store.corroborate_shadow(chunk, embedding, &ids)? {
-                    ids.push(existing);
+            if !skip_corroboration && self.store.config.admission == AdmissionMode::QualityGate {
+                if let Some(existing) =
+                    self.store.corroborate_shadow(chunk, embedding, &seen_ids)?
+                {
+                    seen_ids.push(existing);
+                    inserted.push((existing, "trial".to_string()));
                     continue;
                 }
             }
@@ -518,20 +536,30 @@ impl Memoire {
                     // The fingerprint pre-check above is check-then-act; this insert
                     // re-checks atomically, so a concurrent thread or process that
                     // stored the same chunk meanwhile makes this a skipped duplicate.
-                    let Some(id) = self
-                        .store
-                        .insert_with_quality_if_new(chunk, embedding, &meta)?
-                    else {
+                    let Some((id, final_state)) = (match imported {
+                        Some(imported_meta) => self.store.insert_with_quality_if_new_imported(
+                            chunk,
+                            embedding,
+                            &meta,
+                            imported_meta,
+                        )?,
+                        None => self
+                            .store
+                            .insert_with_quality_if_new(chunk, embedding, &meta)?
+                            .map(|id| (id, meta.store_state.clone())),
+                    }) else {
                         continue;
                     };
-                    self.store.resolve_contradictions_for_id(id)?;
-                    ids.push(id);
+                    if !defer_contradictions {
+                        self.store.resolve_contradictions_for_id(id)?;
+                    }
+                    seen_ids.push(id);
+                    inserted.push((id, final_state));
                     self.insert_count.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
-        log::debug!("remember(): stored ids: {:?}", ids);
-        Ok(ids)
+        Ok(inserted)
     }
 
     /// Embed `query` and return the `top_k` most similar memories.
@@ -740,7 +768,15 @@ impl Memoire {
         self.store.export_namespace()
     }
 
-    /// Export the current namespace including quarantined rows and their failure history.
+    /// Export the current namespace's non-archived (`archived = 0`) memories,
+    /// including `quarantined` rows and their `failure_count` (as well as
+    /// `store_state` and `source_kind`).
+    ///
+    /// This is not a full database backup: it keeps `memoire_export_version: 1`
+    /// and excludes archived/superseded history, `feedback_events`,
+    /// `prototype_checkpoints`, and internal/decay/session/variance fields
+    /// (`last_accessed_at`, `trust_variance`, `trust_samples`,
+    /// `trust_last_session_id`, `last_used_at`, `ingestion_driver`).
     pub fn export_namespace_full(&self) -> Result<serde_json::Value> {
         self.store.export_namespace_full()
     }
@@ -768,51 +804,62 @@ impl Memoire {
             })?;
 
         let mut imported_count = 0;
+        let now = quality::now_ts();
         for mem in memories {
             let content = match mem.get("content").and_then(|v| v.as_str()) {
                 Some(c) => c,
                 None => continue,
             };
 
-            let ids = self.remember(content)?;
-            if ids.is_empty() {
-                continue;
+            match trust {
+                ImportTrust::Reset => {
+                    let ids = self.remember(content)?;
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    imported_count += 1;
+                }
+                ImportTrust::PreserveBounded => {
+                    let imported_meta = store::ImportedMetadata::from_raw(
+                        mem.get("trust_ema")
+                            .and_then(|v| v.as_f64())
+                            .map(|f| f as f32),
+                        mem.get("reinforcement_count")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0),
+                        mem.get("failure_count")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0),
+                        mem.get("importance_base")
+                            .and_then(|v| v.as_f64())
+                            .map(|f| f as f32)
+                            .unwrap_or(0.5),
+                        mem.get("confidence")
+                            .and_then(|v| v.as_f64())
+                            .map(|f| f as f32)
+                            .unwrap_or(0.5),
+                        mem.get("created_at").and_then(|v| v.as_i64()),
+                        mem.get("store_state").and_then(|v| v.as_str()) == Some("quarantined"),
+                        now,
+                    );
+                    let rows = self.ingest_with_source(
+                        content,
+                        "agent",
+                        true,
+                        true,
+                        Some(&imported_meta),
+                    )?;
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    for (id, final_state) in &rows {
+                        if matches!(final_state.as_str(), "active" | "trial" | "shadow") {
+                            self.store.resolve_contradictions_for_id(*id)?;
+                        }
+                    }
+                    imported_count += 1;
+                }
             }
-            if trust == ImportTrust::PreserveBounded {
-                let trust_ema = mem
-                    .get("trust_ema")
-                    .and_then(|v| v.as_f64())
-                    .map(|f| f as f32);
-                let reinforcement_count = mem
-                    .get("reinforcement_count")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let importance_base = mem
-                    .get("importance_base")
-                    .and_then(|v| v.as_f64())
-                    .map(|f| f as f32)
-                    .unwrap_or(0.5);
-                let confidence = mem
-                    .get("confidence")
-                    .and_then(|v| v.as_f64())
-                    .map(|f| f as f32)
-                    .unwrap_or(0.5);
-                let created_at = mem.get("created_at").and_then(|v| v.as_i64());
-                let failure_count = mem
-                    .get("failure_count")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                self.store.update_imported_metadata_with_failures(
-                    &ids,
-                    trust_ema,
-                    reinforcement_count,
-                    failure_count,
-                    importance_base,
-                    confidence,
-                    created_at,
-                )?;
-            }
-            imported_count += 1;
         }
         Ok(imported_count)
     }

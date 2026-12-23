@@ -471,6 +471,22 @@ class Memoire:
         except Exception as e:
             raise MemoireError(f"export_namespace() failed: {e}") from e
 
+    def export_namespace_full(self) -> dict:
+        """Export the current namespace's non-archived memories, including quarantined rows
+        and their ``failure_count`` (as well as ``store_state`` and ``source_kind``).
+
+        This is not a full database backup: it keeps ``memoire_export_version: 1`` and
+        excludes archived/superseded history, ``feedback_events``, ``prototype_checkpoints``,
+        and internal/decay/session/variance fields (``last_accessed_at``, ``trust_variance``,
+        ``trust_samples``, ``trust_last_session_id``, ``last_used_at``, ``ingestion_driver``).
+        """
+        impl = self._native()
+        try:
+            res_str = impl.export_namespace_full()
+            return json.loads(res_str)
+        except Exception as e:
+            raise MemoireError(f"export_namespace_full() failed: {e}") from e
+
     def import_namespace(self, snapshot: dict, preserve_trust: bool = False) -> int:
         """Import memories from a namespace snapshot dict.
 

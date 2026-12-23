@@ -238,6 +238,96 @@ impl StoreInner {
 /// bound against absurd values, not a claim about how much trust is deserved.
 pub const IMPORT_MAX_REINFORCEMENT: i64 = 1_000;
 
+/// Validated, clamped per-memory metadata for [`crate::ImportTrust::PreserveBounded`].
+///
+/// Every bound is enforced in [`Self::from_raw`] so no write path can persist
+/// out-of-range values. `quarantined_in_snapshot` can only restrict visibility
+/// (forcing `"quarantined"`); snapshot claims of `"active"` or `"trial"` are
+/// never accepted to elevate trust or bypass admission gating.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ImportedMetadata {
+    pub trust_ema: Option<f32>,
+    pub reinforcement_count: i64,
+    pub failure_count: i64,
+    pub importance_base: f32,
+    pub confidence: f32,
+    pub created_at: Option<i64>,
+    pub quarantined_in_snapshot: bool,
+}
+
+impl ImportedMetadata {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_raw(
+        trust_ema: Option<f32>,
+        reinforcement_count: i64,
+        failure_count: i64,
+        importance_base: f32,
+        confidence: f32,
+        created_at: Option<i64>,
+        quarantined_in_snapshot: bool,
+        now: i64,
+    ) -> Self {
+        let unit = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.5
+            }
+        };
+        Self {
+            trust_ema: trust_ema
+                .filter(|t| t.is_finite())
+                .map(|t| t.clamp(0.0, 1.0)),
+            reinforcement_count: reinforcement_count.clamp(0, IMPORT_MAX_REINFORCEMENT),
+            failure_count: failure_count.clamp(0, IMPORT_MAX_REINFORCEMENT),
+            importance_base: unit(importance_base),
+            confidence: unit(confidence),
+            created_at: created_at.map(|c| c.clamp(0, now)),
+            quarantined_in_snapshot,
+        }
+    }
+
+    pub(crate) fn has_evidence(&self) -> bool {
+        self.reinforcement_count > 0 || self.failure_count > 0
+    }
+}
+
+/// Derive the `store_state` for a row receiving validated imported metadata.
+///
+/// - `"rejected"` stays `"rejected"` (never resurrect).
+/// - `"quarantined"` stays `"quarantined"` (never clear quarantine on import/update).
+/// - If counts imply quarantine or `quarantined_in_snapshot` is true, transition
+///   `"trial"`, `"active"`, `"shadow"`, and `"probationary"` to `"quarantined"`.
+/// - Live rows (`"trial"`, `"active"`) follow `derive_live_state(rc, fc)`.
+/// - Hidden `"shadow"` / `"probationary"` rows stay put unless quarantined (never
+///   silently promoted without corroboration or operator action).
+pub(crate) fn resolve_imported_state(
+    current_state: &str,
+    reinforcement_count: i64,
+    failure_count: i64,
+    quarantined_in_snapshot: bool,
+) -> &'static str {
+    if current_state == "rejected" {
+        return "rejected";
+    }
+    if current_state == "quarantined" {
+        return "quarantined";
+    }
+    let derived = derive_live_state(reinforcement_count, failure_count);
+    if derived == "quarantined" || quarantined_in_snapshot {
+        return "quarantined";
+    }
+    if is_live_state(current_state) {
+        derived
+    } else if current_state == "shadow" {
+        "shadow"
+    } else if current_state == "probationary" {
+        "probationary"
+    } else {
+        "shadow"
+    }
+}
+
 /// Cosine at or above which two chunks count as restatements of one another when
 /// corroborating a hidden `shadow` row (see `Store::corroborate_shadow`).
 pub const NEAR_DUPLICATE_COSINE: f32 = 0.92;
@@ -1432,8 +1522,8 @@ impl Store {
         embedding: &[f32],
         quality: &QualityMeta,
     ) -> Result<i64> {
-        match self.insert_row(content, embedding, quality, false)? {
-            Some(id) => Ok(id),
+        match self.insert_row(content, embedding, quality, false, None)? {
+            Some((id, _)) => Ok(id),
             None => unreachable!("an unconditional insert always yields a row id"),
         }
     }
@@ -1449,7 +1539,23 @@ impl Store {
         embedding: &[f32],
         quality: &QualityMeta,
     ) -> Result<Option<i64>> {
-        self.insert_row(content, embedding, quality, true)
+        Ok(self
+            .insert_row(content, embedding, quality, true, None)?
+            .map(|(id, _)| id))
+    }
+
+    /// Atomic duplicate-checked insert carrying validated [`ImportedMetadata`].
+    /// Writes historical counts, clamped trust/confidence/importance, `created_at`,
+    /// and the derived `store_state` in the single `INSERT` transaction, returning
+    /// `(id, final_store_state)` so callers can gate follow-up contradiction checks.
+    pub(crate) fn insert_with_quality_if_new_imported(
+        &self,
+        content: &str,
+        embedding: &[f32],
+        quality: &QualityMeta,
+        imported: &ImportedMetadata,
+    ) -> Result<Option<(i64, String)>> {
+        self.insert_row(content, embedding, quality, true, Some(imported))
     }
 
     fn insert_row(
@@ -1458,7 +1564,8 @@ impl Store {
         embedding: &[f32],
         quality: &QualityMeta,
         skip_if_duplicate: bool,
-    ) -> Result<Option<i64>> {
+        imported: Option<&ImportedMetadata>,
+    ) -> Result<Option<(i64, String)>> {
         self.refresh_external_state()?;
         assert!(
             quality.store_state == "active"
@@ -1473,12 +1580,45 @@ impl Store {
         let blob = vec_to_blob(embedding);
         // Clamp trust-related fields to valid ranges before writing so CHECK
         // constraints are never triggered by normal application logic.
-        let confidence = quality.confidence.clamp(0.0_f32, 1.0_f32);
         let novelty = quality.novelty.clamp(0.0_f32, 1.0_f32);
-        // Live rows take the state their feedback counts imply: an admission decision is
-        // not evidence, so e.g. a caller-supplied "active" with no reinforcement is `trial`.
-        let store_state = next_state(&quality.store_state, quality.reinforcement_count, 0);
         let now_ts_val = now_ts();
+        let (
+            importance_base,
+            confidence,
+            store_state,
+            reinforcement_count,
+            failure_count,
+            trust_ema,
+            created_at,
+        ) = match imported {
+            Some(meta) => (
+                meta.importance_base,
+                meta.confidence,
+                resolve_imported_state(
+                    &quality.store_state,
+                    meta.reinforcement_count,
+                    meta.failure_count,
+                    meta.quarantined_in_snapshot,
+                )
+                .to_string(),
+                meta.reinforcement_count,
+                meta.failure_count,
+                meta.trust_ema,
+                meta.created_at.unwrap_or(now_ts_val),
+            ),
+            None => (
+                quality.importance_base,
+                quality.confidence.clamp(0.0_f32, 1.0_f32),
+                // Live rows take the state their feedback counts imply: an admission decision is
+                // not evidence, so e.g. a caller-supplied "active" with no reinforcement is `trial`.
+                next_state(&quality.store_state, quality.reinforcement_count, 0),
+                quality.reinforcement_count,
+                0_i64,
+                None::<f32>,
+                now_ts_val,
+            ),
+        };
+        let has_evidence = reinforcement_count > 0 || failure_count > 0;
         let fingerprint = quality.fingerprint.as_str();
         // A row enters the caches exactly when a cold reload would load it
         // (`archived = 0 AND superseded_by IS NULL`, whatever its state: non-live states
@@ -1495,28 +1635,30 @@ impl Store {
                 }
                 tx.execute(
                     "INSERT INTO memories (
-                namespace, content, embedding,
+                namespace, content, embedding, created_at,
                 importance_base, confidence, novelty,
                 actionability, evidence, consequence, reusability,
-                source_kind, store_state, reinforcement_count,
+                source_kind, store_state, reinforcement_count, failure_count,
                 last_accessed_at, superseded_by, contradiction_group,
                 archived, effective_weight, fingerprint, claim_key, claim_value,
                 trust_ema, trust_variance, trust_samples, trust_last_session_id,
                 ingestion_driver, last_used_at
             ) VALUES (
-                ?1, ?2, ?3,
-                ?4, ?5, ?6,
-                ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13,
-                ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24, ?25, ?26, ?27
+                ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22, ?23,
+                ?24, ?25, ?26, ?27,
+                ?28, ?29
             )",
                     params![
                         self.namespace,
                         content,
                         blob,
-                        quality.importance_base,
+                        created_at,
+                        importance_base,
                         confidence,
                         novelty,
                         quality.actionability,
@@ -1525,7 +1667,8 @@ impl Store {
                         quality.reusability,
                         quality.source_kind,
                         store_state,
-                        quality.reinforcement_count,
+                        reinforcement_count,
+                        failure_count,
                         quality.last_accessed_at,
                         quality.superseded_by,
                         quality.contradiction_group,
@@ -1534,7 +1677,7 @@ impl Store {
                         quality.fingerprint,
                         quality.claim_key,
                         quality.claim_value,
-                        None::<f32>,
+                        trust_ema,
                         0.0,
                         0,
                         None::<String>,
@@ -1544,20 +1687,20 @@ impl Store {
                 )?;
                 let id = tx.last_insert_rowid();
                 tx.commit()?;
-                Ok(Some(id))
+                Ok(Some((id, store_state.clone())))
             },
-            |inner, id| {
+            |inner, inserted| {
                 if !cacheable {
                     return;
                 }
-                if let Some(id) = *id {
+                if let Some((id, state)) = inserted {
                     // Only patch a loaded cache; an unloaded one picks the row up from
                     // SQLite on its next (coherence-locked) load.
                     if inner.embedding_cache_loaded {
-                        inner.embedding_cache.push((id, embedding.to_vec()));
-                        inner.set_hidden(id, !is_live_state(&store_state));
-                        if quality.reinforcement_count > 0 {
-                            inner.verified.insert(id);
+                        inner.embedding_cache.push((*id, embedding.to_vec()));
+                        inner.set_hidden(*id, !is_live_state(state));
+                        if has_evidence {
+                            inner.verified.insert(*id);
                         }
                         inner.hnsw_dirty = true;
                     }
@@ -2105,7 +2248,8 @@ impl Store {
 
         let target_row = conn.query_row(
             "SELECT content, embedding, created_at, claim_value,
-                    reinforcement_count, failure_count, last_accessed_at
+                    reinforcement_count, failure_count, last_accessed_at,
+                    store_state, superseded_by
              FROM memories WHERE id = ?1 AND namespace = ?2 AND archived = 0",
             params![id, ns],
             |r| {
@@ -2117,6 +2261,8 @@ impl Store {
                     r.get::<_, i64>(4)?,
                     r.get::<_, i64>(5)?,
                     r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
                 ))
             },
         );
@@ -2129,6 +2275,8 @@ impl Store {
             new_rc,
             new_fc,
             _new_last_accessed,
+            target_state,
+            superseded_by,
         ) = match target_row {
             Ok(v) => {
                 report.memory_exists = true;
@@ -2139,6 +2287,15 @@ impl Store {
                 return Ok(report);
             }
         };
+
+        if superseded_by.is_some() {
+            report.skipped_reason = Some("superseded".to_string());
+            return Ok(report);
+        }
+        if !matches!(target_state.as_str(), "active" | "trial" | "shadow") {
+            report.skipped_reason = Some(format!("state_{target_state}"));
+            return Ok(report);
+        }
 
         let new_emb = match blob_to_vec(&new_blob) {
             Some(v) => v,
@@ -2573,7 +2730,15 @@ impl Store {
         self.export_namespace_inner(false)
     }
 
-    /// Full backup export including quarantined rows and their failure history (`#129`).
+    /// Export the current namespace's non-archived (`archived = 0`) memories,
+    /// including `quarantined` rows and their `failure_count` (as well as
+    /// `store_state` and `source_kind`).
+    ///
+    /// This is not a full database backup: it keeps `memoire_export_version: 1`
+    /// and excludes archived/superseded history, `feedback_events`,
+    /// `prototype_checkpoints`, and internal/decay/session/variance fields
+    /// (`last_accessed_at`, `trust_variance`, `trust_samples`,
+    /// `trust_last_session_id`, `last_used_at`, `ingestion_driver`).
     pub fn export_namespace_full(&self) -> Result<serde_json::Value> {
         self.export_namespace_inner(true)
     }
@@ -2677,79 +2842,98 @@ impl Store {
             return Ok(());
         }
         let now = now_ts();
-        let unit = |v: f32| {
-            if v.is_finite() {
-                v.clamp(0.0, 1.0)
-            } else {
-                0.5
-            }
-        };
-        let trust_ema = trust_ema
-            .filter(|t| t.is_finite())
-            .map(|t| t.clamp(0.0, 1.0));
-        let reinforcement_count = reinforcement_count.clamp(0, IMPORT_MAX_REINFORCEMENT);
-        let failure_count = failure_count.clamp(0, IMPORT_MAX_REINFORCEMENT);
-        let importance_base = unit(importance_base);
-        let confidence = unit(confidence);
-        let created_at = created_at.map(|c| c.clamp(0, now));
-        let live_state = derive_live_state(reinforcement_count, failure_count);
-        let has_evidence = reinforcement_count > 0 || failure_count > 0;
-        let is_quarantined = live_state == "quarantined";
+        let meta = ImportedMetadata::from_raw(
+            trust_ema,
+            reinforcement_count,
+            failure_count,
+            importance_base,
+            confidence,
+            created_at,
+            false,
+            now,
+        );
+        let has_evidence = meta.has_evidence();
         self.with_write_connection(
             |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut updated: Vec<(i64, bool, bool)> = Vec::new();
                 for chunk in ids.chunks(500) {
                     let ph = std::iter::repeat_n("?", chunk.len())
                         .collect::<Vec<_>>()
                         .join(",");
-                    let query = format!(
-                        "UPDATE memories
-                         SET trust_ema = ?1, reinforcement_count = ?2, importance_base = ?3,
-                             confidence = ?4, created_at = COALESCE(?5, created_at),
-                             failure_count = ?6,
-                             store_state = CASE WHEN store_state IN ('trial', 'active')
-                                                THEN ?7 ELSE store_state END
-                         WHERE namespace = ?8 AND id IN ({ph})"
+                    let select_sql = format!(
+                        "SELECT id, store_state, archived, superseded_by
+                         FROM memories
+                         WHERE namespace = ?1 AND id IN ({ph})"
                     );
-                    let mut sql_params: Vec<rusqlite::types::Value> =
-                        Vec::with_capacity(chunk.len() + 8);
-                    sql_params.push(match trust_ema {
-                        Some(v) => rusqlite::types::Value::Real(v as f64),
-                        None => rusqlite::types::Value::Null,
-                    });
-                    sql_params.push(rusqlite::types::Value::Integer(reinforcement_count));
-                    sql_params.push(rusqlite::types::Value::Real(importance_base as f64));
-                    sql_params.push(rusqlite::types::Value::Real(confidence as f64));
-                    sql_params.push(match created_at {
-                        Some(v) => rusqlite::types::Value::Integer(v),
-                        None => rusqlite::types::Value::Null,
-                    });
-                    sql_params.push(rusqlite::types::Value::Integer(failure_count));
-                    sql_params.push(rusqlite::types::Value::Text(live_state.to_string()));
-                    sql_params.push(rusqlite::types::Value::Text(self.namespace.clone()));
+                    let mut select_params: Vec<rusqlite::types::Value> =
+                        Vec::with_capacity(chunk.len() + 1);
+                    select_params.push(rusqlite::types::Value::Text(self.namespace.clone()));
                     for &cid in chunk {
-                        sql_params.push(rusqlite::types::Value::Integer(cid));
+                        select_params.push(rusqlite::types::Value::Integer(cid));
                     }
-                    tx.execute(&query, rusqlite::params_from_iter(sql_params))?;
+                    let rows: Vec<(i64, String, i64, Option<i64>)> = {
+                        let mut stmt = tx.prepare(&select_sql)?;
+                        let iter =
+                            stmt.query_map(rusqlite::params_from_iter(select_params), |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                    r.get::<_, Option<i64>>(3)?,
+                                ))
+                            })?;
+                        iter.collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+                    for (cid, current_state, archived, superseded_by) in rows {
+                        let new_state = resolve_imported_state(
+                            &current_state,
+                            meta.reinforcement_count,
+                            meta.failure_count,
+                            meta.quarantined_in_snapshot,
+                        );
+                        tx.execute(
+                            "UPDATE memories
+                             SET trust_ema = ?1, reinforcement_count = ?2, importance_base = ?3,
+                                 confidence = ?4, created_at = COALESCE(?5, created_at),
+                                 failure_count = ?6, store_state = ?7
+                             WHERE namespace = ?8 AND id = ?9",
+                            params![
+                                meta.trust_ema,
+                                meta.reinforcement_count,
+                                meta.importance_base,
+                                meta.confidence,
+                                meta.created_at,
+                                meta.failure_count,
+                                new_state,
+                                self.namespace,
+                                cid,
+                            ],
+                        )?;
+                        let cacheable = archived == 0 && superseded_by.is_none();
+                        updated.push((cid, !is_live_state(new_state), cacheable));
+                    }
                 }
                 tx.commit()?;
-                Ok(())
+                Ok(updated)
             },
-            |inner, _| {
+            |inner, updated| {
                 if inner.embedding_cache_loaded {
-                    for &id in ids {
+                    for &(id, hidden, cacheable) in updated {
+                        if !cacheable {
+                            continue;
+                        }
                         if has_evidence {
                             inner.verified.insert(id);
                         } else {
                             inner.verified.remove(&id);
                         }
-                        if is_quarantined {
-                            inner.set_hidden(id, true);
-                        }
+                        inner.set_hidden(id, hidden);
                     }
                 }
             },
-        )
+        )?;
+        Ok(())
     }
 
     /// Maximal Marginal Relevance reranking.
@@ -5546,5 +5730,131 @@ mod tests {
         // 4 threads x 15 own inserts, plus 30 external inserts minus 10 forgotten.
         let expected = 4 * 15 + 30 - 10;
         assert_eq!(store.count().unwrap(), expected);
+    }
+
+    #[test]
+    fn resolve_contradictions_skips_quarantined_probationary_and_superseded_targets() {
+        let store = Store::in_memory().unwrap();
+        let make_row = |content: &str, state: &str| {
+            let mut meta = QualityMeta::default_active(content);
+            meta.store_state = state.to_string();
+            meta.claim_value = Some("positive".to_string());
+            store
+                .insert_with_quality(content, &[1.0, 0.0], &meta)
+                .unwrap()
+        };
+
+        let q_id = make_row("Always allow retry on timeout", "quarantined");
+        let p_id = make_row("Always allow retry on socket reset", "probationary");
+        let s_id = make_row("Always allow retry on connection drop", "trial");
+        let winner_id = make_row("Always allow retry on transient errors", "trial");
+        {
+            let conn = store.pool.get().unwrap();
+            conn.execute(
+                "UPDATE memories SET superseded_by = ?1 WHERE id = ?2",
+                params![winner_id, s_id],
+            )
+            .unwrap();
+        }
+        let _rival = make_row("Never allow retry on timeout", "trial");
+
+        let q_report = store.resolve_contradictions_detailed(q_id).unwrap();
+        assert!(q_report.memory_exists);
+        assert_eq!(
+            q_report.skipped_reason.as_deref(),
+            Some("state_quarantined")
+        );
+        assert_eq!(q_report.pairs_evaluated, 0);
+
+        let p_report = store.resolve_contradictions_detailed(p_id).unwrap();
+        assert!(p_report.memory_exists);
+        assert_eq!(
+            p_report.skipped_reason.as_deref(),
+            Some("state_probationary")
+        );
+        assert_eq!(p_report.pairs_evaluated, 0);
+
+        let s_report = store.resolve_contradictions_detailed(s_id).unwrap();
+        assert!(s_report.memory_exists);
+        assert_eq!(s_report.skipped_reason.as_deref(), Some("superseded"));
+        assert_eq!(s_report.pairs_evaluated, 0);
+    }
+
+    #[test]
+    fn update_imported_metadata_quarantines_shadow_and_probationary_and_syncs_cache() {
+        let store = Store::in_memory().unwrap();
+        let make_row = |content: &str, state: &str, emb: &[f32]| {
+            let mut meta = QualityMeta::default_active(content);
+            meta.store_state = state.to_string();
+            store.insert_with_quality(content, emb, &meta).unwrap()
+        };
+
+        let shadow_q = make_row("shadow quarantined", "shadow", &[1.0, 0.0]);
+        let prob_q = make_row("probationary quarantined", "probationary", &[0.0, 1.0]);
+        let shadow_clean = make_row("shadow stays shadow", "shadow", &[0.7, 0.7]);
+        let prob_clean = make_row(
+            "probationary stays probationary",
+            "probationary",
+            &[-1.0, 0.0],
+        );
+        store.max_similarity(&[1.0, 0.0]).unwrap();
+
+        store
+            .update_imported_metadata_with_failures(
+                &[shadow_q, prob_q],
+                Some(0.2),
+                0,
+                5,
+                0.5,
+                0.5,
+                None,
+            )
+            .unwrap();
+        store
+            .update_imported_metadata_with_failures(
+                &[shadow_clean, prob_clean],
+                Some(0.6),
+                4,
+                0,
+                0.5,
+                0.5,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(state_of(&store, shadow_q), "quarantined");
+        assert_eq!(state_of(&store, prob_q), "quarantined");
+        assert_eq!(state_of(&store, shadow_clean), "shadow");
+        assert_eq!(state_of(&store, prob_clean), "probationary");
+        assert_cache_coherent(&store);
+        assert!(store.unquarantine(shadow_q).unwrap());
+        assert!(store.unquarantine(prob_q).unwrap());
+        assert_eq!(state_of(&store, shadow_q), "trial");
+        assert_eq!(state_of(&store, prob_q), "trial");
+        assert_cache_coherent(&store);
+    }
+
+    #[test]
+    fn resolve_imported_state_never_clears_quarantine_or_resurrects_rejected() {
+        assert_eq!(resolve_imported_state("rejected", 10, 0, false), "rejected");
+        assert_eq!(resolve_imported_state("rejected", 0, 5, true), "rejected");
+        assert_eq!(
+            resolve_imported_state("quarantined", 10, 0, false),
+            "quarantined"
+        );
+        assert_eq!(resolve_imported_state("shadow", 0, 5, false), "quarantined");
+        assert_eq!(
+            resolve_imported_state("probationary", 0, 5, false),
+            "quarantined"
+        );
+        assert_eq!(resolve_imported_state("shadow", 0, 0, true), "quarantined");
+        assert_eq!(resolve_imported_state("trial", 0, 0, true), "quarantined");
+        assert_eq!(resolve_imported_state("shadow", 4, 0, false), "shadow");
+        assert_eq!(
+            resolve_imported_state("probationary", 4, 0, false),
+            "probationary"
+        );
+        assert_eq!(resolve_imported_state("trial", 4, 0, false), "active");
+        assert_eq!(resolve_imported_state("active", 0, 0, false), "trial");
     }
 }
