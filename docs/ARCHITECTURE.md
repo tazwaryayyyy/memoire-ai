@@ -10,11 +10,12 @@ Memoire is structured as four clean layers with no circular dependencies:
      ▼
  ┌──────────────────────────────────────────────────────────┐
  │  Public API  (src/lib.rs)                                │
- │  struct Memoire { store, embedder, chunker_config,        │
- │                   scoring_config, reranker? }             │
- │  fn new / new_ns / remember / recall / recall_mmr /       │
- │     recall_reranked / forget / count / clear /            │
- │     export_namespace / import_namespace                   │
+ │  struct Memoire { store, embedder, chunker_config,       │
+ │                   scoring_config, reranker? }            │
+ │  fn new / new_ns / remember / recall / recall_mmr /      │
+ │     recall_reranked / forget / count / clear /           │
+ │     export_namespace / export_namespace_full /           │
+ │     import_namespace / resolve_contradictions_detailed   │
  └────────────┬──────────────────────────┬──────────────────┘
               │                          │
               ▼                          ▼
@@ -71,13 +72,15 @@ chunker::chunk_text(content, config)
     │   Mode::Code(lang): syntax-tree chunking
     │
     ▼
-EmbedProvider::embed(chunks)
+Filter exact duplicates (intra-call + Store::fingerprint_exists)
+    │   Known duplicates are dropped BEFORE invoking ONNX embedding
+    ▼
+EmbedProvider::embed(pending_chunks)
     │   Default: fastembed / ONNX Runtime on CPU, 384-dimensional,
     │   mean pooling + L2 normalisation (done by fastembed)
     │
     ▼
 For each chunk:
-    Store::fingerprint_exists          cached pre-check; skip a known duplicate
     Store::corroborate_shadow          QualityGate only (may promote and return early)
     Store::max_similarity              novelty (stored, weighs 0)
     build_quality_meta, admission, optional IngestionOracle
@@ -138,7 +141,9 @@ Store::mmr_rerank(candidates, query_embedding, top_k, lambda)
     │   Greedy MMR loop:
     │     score_i = lambda × sim(query, cand_i)
     │              − (1−lambda) × max_j∈selected sim(cand_i, selected_j)
-    │   lambda=1.0 → pure relevance (identical to recall)
+    │   lambda<1.0 → relevance uses pure query cosine similarity
+    │                (may differ from recall, which blends cosine, trust, recency)
+    │   lambda>=1.0 → short-circuits to truncated recall order
     │   lambda=0.0 → maximum diversity
     │
     ▼
@@ -183,7 +188,8 @@ CREATE TABLE IF NOT EXISTS memories (
     trust_samples INTEGER NOT NULL DEFAULT 0,
     trust_last_session_id TEXT,
     ingestion_driver TEXT,
-    last_used_at  INTEGER
+    last_used_at  INTEGER,
+    archived_at   INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_memories_created_at
     ON memories (created_at DESC);
@@ -448,12 +454,14 @@ handle's writes are serialized:
 
 - `with_write_connection` runs the write, then patches the caches under the same lock, in commit
   order. If another connection committed around the write, or the write failed, the caches are
-  dropped instead and reloaded lazily.
-- `with_metadata_write_connection` is the same for writes nothing cached depends on
-  (`last_used_at`).
-- `resolve_contradictions_for_id` is the exception: it scans and writes on a pooled connection
-  (individual statements, not one transaction) while holding the cache write lock, then
-  re-baselines the monitor and drops the caches if it changed anything.
+  dropped instead and reloaded lazily. `last_used_at` updates from `Store::search` are batched in
+  500-id chunks inside a `BEGIN IMMEDIATE` transaction via `with_write_connection`. (The former
+  `with_metadata_write_connection` helper was removed.)
+- `resolve_contradictions_detailed` is the exception: it skips `superseded`, `quarantined`,
+  `probationary`, and `rejected` target rows, scans and writes on a pooled connection while holding
+  the cache write lock (evaluating all rivals before mutating state), patches the cache entries for
+  quarantined/superseded losers, and calls `after_unmonitored_write()` to re-baseline the monitor
+  and invalidate caches on error or external writes.
 
 **External writes.** `Store` reads `PRAGMA data_version` on the monitor connection before an
 operation that relies on cached or stored state, and again around its own writes. SQLite changes
@@ -569,9 +577,11 @@ own handle. On Windows, close before deleting or moving the database file.
 `(db_path, namespace)` for the life of the process, with a per-key lock; all of them share the
 default embedding session. Blocking engine calls run on worker threads. It lists 14 standard
 tools, plus `memoire_clear`, `memoire_import` and `memoire_unquarantine` when
-`MEMOIRE_ENABLE_ADMIN_TOOLS` is set. `memoire_unquarantine` restores one quarantined memory and
-clears its failure count; it does not create a missing database. Restoring the loser of a
-contradiction leaves both memories live.
+`MEMOIRE_ENABLE_ADMIN_TOOLS` is set. `memoire_health` also reports `server_version` and
+`engine_version`. `memoire_export(include_quarantined=True)` calls `export_namespace_full()` (or
+returns `unsupported_by_engine` without silent fallback on older engines). `memoire_unquarantine`
+restores one quarantined memory and clears its failure count; it does not create a missing
+database. Restoring the loser of a contradiction leaves both memories live.
 
 ---
 
@@ -586,10 +596,14 @@ Pairs with cosine similarity below `nli_cosine_threshold` (default 0.80) are tre
 - **ONNX NLI model supplied** (`Memoire::with_nli_model(path)` → `OnnxNliChecker`, labels read from the model's `config.json` `id2label`): its label is **authoritative**.
 - **No ONNX model, or ONNX inference returned an error**: lexical fallback (`NliChecker::lexical_label`). `detect_polarity()` classifies each text as `Affirmative`, `Negative` or `Neutral` with a small keyword lexicon; only `Affirmative`/`Negative` pairs can be labelled `Contradiction`, and only when `negation_asymmetry(a, b)` is at least 1, i.e. some negation term appears in exactly one of the texts. Opposing polarity without that asymmetry is `Neutral`. Polarity and asymmetry share one negation lexicon (`NEGATIVE_TERMS`, plus `not` / `no` for asymmetry only). Matching is on whole tokens after lowercasing and trimming punctuation from each token, so `disabled.` matches.
 
-Known gap: `resolve_contradictions_for_id` returns early when the **new** memory's polarity is `Neutral`, so an ONNX model never sees such pairs. There is no automated test that runs a real MNLI model.
+Neutral-polarity target memories are skipped only when no ONNX NLI model is attached
+(`NliChecker::has_model()` is false); when an ONNX NLI model is attached, neutral targets are
+evaluated by it. Targets that are `superseded` or in `quarantined`, `probationary`, or `rejected`
+state are skipped with a structured `skipped_reason`. There is no automated test that runs a real
+MNLI model.
 
 ### Resolution
-`quality::should_supersede(incoming_gravity, existing_gravity, incoming_is_newer)`: the side with the larger `compute_gravity_radius` (posterior trust, `reinforcement_count`, age) wins, and a tie goes to the newer memory. Ingest importance plays no part: it is a weighted centroid cosine that rarely exceeds 0.5, so the earlier rule (`importance_base > 0.50 + 0.40 x gravity`) made every newcomer lose, even against an incumbent with no evidence. The loser is hidden in one of two ways, chosen by `NliChecker::check_with_source`: a verdict from an installed ONNX model (`NliSource::Onnx`) **archives** it (`archived = 1`, `superseded_by` set to the winner's id, removed from the in-memory embedding cache; maintenance deletes archived rows after seven days); a verdict from the lexical fallback (`NliSource::Lexical`) or from the `Legacy` polarity gate only **quarantines** it (`store_state = 'quarantined'`, cache entry marked hidden, still stored, recoverable with `unquarantine`), so contradiction resolution itself never deletes a memory on a heuristic verdict. (Maintenance pruning does not delete such a row from the `0.2.1` tree on: its 30-day rule skips `store_state = 'quarantined'`, see "Background Maintenance Scheduler" below. In `0.2.0` and earlier that rule did not look at `store_state` and could delete it.)
+`quality::should_supersede(incoming_gravity, existing_gravity, incoming_is_newer)`: the side with the larger unbounded `compute_gravity_radius` (undecayed `posterior_trust`, `reinforcement_count`, age) wins, and a tie goes to the newer memory. All rivals are evaluated before mutating state so a losing target never leaves a weaker row superseded by a dead id. Ingest importance plays no part: it is a weighted centroid cosine that rarely exceeds 0.5, so the earlier rule (`importance_base > 0.50 + 0.40 x gravity`) made every newcomer lose, even against an incumbent with no evidence. The loser is hidden in one of two ways, chosen by `NliChecker::check_with_source`: a verdict from an installed ONNX model (`NliSource::Onnx`) **archives** it (`archived = 1`, `archived_at` recorded, `superseded_by` set to the winner's id, removed from the in-memory embedding cache; maintenance deletes archived rows 7 days after archival); a verdict from the lexical fallback (`NliSource::Lexical`) or from the `Legacy` polarity gate only **quarantines** it (`store_state = 'quarantined'`, cache entry marked hidden, still stored, recoverable with `unquarantine`), so contradiction resolution itself never deletes a memory on a heuristic verdict. (Maintenance pruning does not delete such a row from the `0.2.1` tree on: its 30-day rule skips `store_state = 'quarantined'`, see "Background Maintenance Scheduler" below. In `0.2.0` and earlier that rule did not look at `store_state` and could delete it.)
 
 `ScoringConfig::contradiction_mode` selects `Nli` (default), `Legacy` (cosine + stored polarity only) or `Off` (this step is skipped entirely).
 
@@ -597,20 +611,40 @@ Known gap: `resolve_contradictions_for_id` returns early when the **new** memory
 
 ## Export / Import (P3.2)
 
-`export_namespace()` serialises all non-archived, non-quarantined memories in the current namespace to a JSON snapshot:
+`export_namespace()` serialises non-archived, non-quarantined memories in the current namespace
+to a `memoire_export_version: 1` JSON snapshot. `export_namespace_full()` (Option A `v1` scope)
+keeps `memoire_export_version: 1` and additionally includes non-archived `quarantined` rows,
+`failure_count`, `store_state`, and `source_kind`. Both exclude archived/superseded history,
+`feedback_events`, `prototype_checkpoints`, and internal/decay/session/variance fields
+(`last_accessed_at`, `trust_variance`, `trust_samples`, `trust_last_session_id`, `last_used_at`,
+`ingestion_driver`):
 
 ```json
 {
   "memoire_export_version": 1,
   "namespace": "billing-agent",
   "exported_at": 1718000000,
+  "include_quarantined": false,
   "memories": [
-    { "content": "...", "trust_ema": 0.62, "reinforcement_count": 3, ... }
+    { "content": "...", "trust_ema": 0.62, "reinforcement_count": 3, "failure_count": 0, ... }
   ]
 }
 ```
 
-Embeddings and raw IDs are **never exported** — they are recomputed on import. `import_namespace()` calls `remember()` on each content string (which re-embeds, deduplicates, and runs quality scoring). By default (`ImportTrust::Reset`; Python `preserve_trust=False`; CLI without `--preserve-trust`) that is all: snapshot metadata is ignored, so a hostile snapshot cannot inject trust. Only with explicit opt-in (`ImportTrust::PreserveBounded`) are `trust_ema`, `reinforcement_count`, `importance_base`, `confidence` and `created_at` overwritten from the snapshot, each clamped to bounds. The MCP `memoire_import` tool never preserves trust.
+Embeddings and raw IDs are **never exported** — they are recomputed on import. `import_namespace()`
+calls `remember()` on each content string (which re-embeds, deduplicates, and runs quality
+scoring). By default (`ImportTrust::Reset`; Python `preserve_trust=False`; CLI without
+`--preserve-trust`) that is all: snapshot metadata is ignored, so a hostile snapshot cannot inject
+trust. With explicit opt-in (`ImportTrust::PreserveBounded`), `import_namespace_with()` routes
+through `ingest_with_source(..., skip_corroboration=true, defer_contradictions=true, Some(&imported_meta))`
+and `Store::insert_with_quality_if_new_imported()`, applying clamped `trust_ema`,
+`reinforcement_count`, `failure_count`, `importance_base`, `confidence`, and `created_at`
+atomically at insert time. `corroborate_shadow` is skipped, `"active"` / `"trial"` snapshot claims
+are rejected, and `resolve_imported_state()` keeps `"rejected"` / `"quarantined"` rows in place
+while transitioning `QualityGate` `"shadow"` / `"probationary"` rows to `"quarantined"` when counts
+imply quarantine or the snapshot marks them quarantined. Contradiction checks are deferred until
+after the entry's chunks commit (running only for `"active"`, `"trial"`, or `"shadow"` rows). The
+MCP `memoire_import` tool never preserves trust.
 
 ---
 
@@ -624,7 +658,7 @@ On `wasm32-unknown-unknown`, the following modules are excluded via `#[cfg(not(t
 - `py_ffi` (PyO3)
 - The `Memoire` struct and all its methods
 
-The `quality` and `chunker` modules compile for `wasm32`. On wasm32 the `tree-sitter` AST chunking is not built (`cfg(not(target_arch = "wasm32"))`), so `chunk_code_ast` falls back to the regex-based code chunker there. This target is **postponed**: `quality::now_ts()` calls `SystemTime::now()`, which compiles on `wasm32-unknown-unknown` but is expected to panic at runtime. CI only compile-checks this target. WASM re-exports available:
+The `quality` and `chunker` modules compile for `wasm32`. On wasm32 the `tree-sitter` AST chunking is not built (`cfg(not(target_arch = "wasm32"))`), so `chunk_code_ast` falls back to the regex-based code chunker there. `quality::now_ts()` returns `0` on `wasm32-unknown-unknown` (no longer calls `SystemTime::now()` or panics). This target remains **postponed**; CI only compile-checks it. WASM re-exports available:
 
 ```rust
 pub use quality::{NliChecker, NliLabel, ScoringConfig, detect_polarity, cosine_similarity};
@@ -642,7 +676,7 @@ cargo build --target wasm32-unknown-unknown --no-default-features --features was
 Memoire includes an asynchronous background maintenance scheduler that cleans up and handles other routine tasks. It does not rebuild the HNSW index itself: `maintenance_pass` archives superseded rows and deletes aged ones, and removing a row from the embedding cache sets `hnsw_dirty`, so the index is rebuilt lazily by the next HNSW-backed search.
 - **Opt-in**: nothing runs unless the caller starts it (Rust or Python `start_background_maintenance`) or calls `maintenance_pass()` from Rust. The MCP server does not.
 - **Scheduler Actions**: Runs `Store::maintenance_pass()` automatically.
-- **What it deletes**, in this namespace: archived rows more than 7 days after *creation*; and live rows more than 30 days old with `reinforcement_count = 0` and `importance_base < 0.12` that are not `store_state = 'quarantined'` (and are not superseded). Quarantined rows are hidden but recoverable with `unquarantine`, so this rule leaves them alone (since `0.2.1`; `0.2.0` and earlier did not check `store_state` and deleted them). The rule does not check `failure_count`, and rows in other states (`trial`, `shadow`, `probationary`, `active`) are pruned as before. The first rule (archived rows) does not look at `store_state` either.
+- **What it deletes**, in this namespace: archived rows more than 7 days after *archival* (`COALESCE(archived_at, created_at)`); and live rows more than 30 days old with `reinforcement_count = 0` and `importance_base < 0.12` that are not `store_state = 'quarantined'` (and are not superseded). Quarantined rows are hidden but recoverable with `unquarantine`, so this rule leaves them alone (since `0.2.1`; `0.2.0` and earlier did not check `store_state` and deleted them). The rule does not check `failure_count`, and rows in other states (`trial`, `shadow`, `probationary`, `active`) are pruned as before. The first rule (archived rows) does not look at `store_state` either.
 - **Triggers**: Supports both time-based (e.g. run every `interval_secs` seconds) and count-based triggers (e.g. run when insertion counter reaches `threshold` inserts).
 - **Wiring**: `Memoire::start_background_maintenance` starts the watchers in `src/background.rs`: the interval scheduler (`spawn_maintenance_scheduler`), the insert-count watcher (`spawn_count_watcher`) and a reinforcement watcher that triggers `recompute_prototypes` every 100 reinforcements. It uses the ambient Tokio runtime if one exists, otherwise a private one-worker runtime. `Drop for Memoire` aborts every watcher handle and shuts down the owned runtime if there is one.
 
@@ -660,10 +694,10 @@ Memoire includes an asynchronous background maintenance scheduler that cleans up
 - **Method**: `recall_explained(query, top_k)` returns a list of `RecallAttribution` structs.
 - **Fields**:
   - `memory`: The retrieved memory chunk.
-  - `semantic_score`: The memory's composite ranking `score` (`0.75*cosine + 0.20*trust + 0.05*recency_bonus`), not the raw cosine.
+  - `semantic_score`: Pure query cosine similarity (`raw_cos`).
   - `trust`: Decayed Beta-posterior trust.
   - `uncertainty`: The memory's uncertainty rating.
   - `effective_weight`: Weight derived from importance, age and reinforcement count; not part of search ranking.
-  - `rank_score`: `0.65 * score + 0.25 * trust + 0.10 * effective_weight`, clamped to `[0, 1]`. Reported only; results are not reordered by it.
+  - `rank_score`: The actual retrieval ranking score (`memory.score` = `0.75*cosine + 0.20*trust + 0.05*recency_bonus`).
   - `reasons`: Human-readable tags describing why the memory was retrieved/ranked this way (e.g., "high semantic relevance", "hint-level trust", "high uncertainty").
 

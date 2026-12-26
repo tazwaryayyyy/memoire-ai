@@ -122,20 +122,45 @@ Known, immutable provenance differences in `0.1.0`:
 
 Never move or delete a published tag, and never reuse a published version number.
 
-## Next Release
+## Next Release: 0.2.2 (In This Tree, Not Published)
 
-No version after `0.2.1` is prepared: the versions in this tree are `0.2.1`, which is published
-(see [Published Releases](#published-releases)). Open items recorded after the `0.2.1` release:
+Version `0.2.2` is prepared in this source tree on top of `main` (`8d92a53`) and is **not yet
+published** to PyPI, crates.io, or the Official MCP Registry. `0.2.1` remains the latest published
+release (see [Published Releases](#published-releases)).
+
+Pre-tag checklist:
+
+- Confirm `Cargo.lock` updates only `memoire-engine` (`0.2.1` -> `0.2.2`) and `mcp-server/uv.lock`
+  updates only `memoire-engine` and `memoire-mcp` (`0.2.1` -> `0.2.2`), with zero third-party
+  dependency changes (`chacha20`, `der`, `pin-project-lite` frozen at `8d92a53`).
+- Run `python scripts/check_release_metadata.py --tag v0.2.2`, `uv lock --check`,
+  `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`,
+  `cargo test --locked`, and `cd mcp-server && uv sync --locked --extra dev && uv run pytest`.
+- Run `.github/workflows/release.yml` via `workflow_dispatch` on the release branch before tagging.
+  (`smoke-wheels` now tests macOS `arm64` on `py3.13` only; Ubuntu and Windows test `3.10` and `3.13`.)
+
+Post-publish checklist (only after explicit owner go-ahead and tag `v0.2.2`):
+
+- Approve `publish-pypi-engine`, wait for PyPI JSON API HTTP `200`, then approve `publish-pypi-mcp`.
+- Publish `memoire-engine` `0.2.2` to crates.io (`cargo publish --dry-run --locked`, then
+  `cargo publish --locked`) and `io.github.tazwaryayyyy/memoire-mcp` `0.2.2` to the Official MCP
+  Registry (`mcp-publisher validate && mcp-publisher publish`).
+- Run clean-room verification (`uvx --refresh memoire-mcp==0.2.2 --warmup` and
+  `cargo add memoire-engine@0.2.2 && cargo check`), review and publish the draft GitHub Release,
+  and only then move `0.2.2` into [Published Releases](#published-releases).
+
+Open verification notes carried over from `0.2.1`:
 
 - **One real MCP client has been verified end to end on the published `0.2.1` packages**
   (`remember`, `recall`, restart the client, `recall`): Claude Desktop on Windows is verified (see
   [`testing/claude-desktop-windows-0.2.1.md`](testing/claude-desktop-windows-0.2.1.md)); Claude Code
-  and Cursor are not yet verified live on `0.2.1`. The clean-room `--warmup` run above does not
-  exercise a client, and GUI clients often do not inherit `HF_HOME` or `FASTEMBED_CACHE_DIR` from a
-  shell, so those must be set in the client's own `env` block.
+  and Cursor are not yet verified live on `0.2.1`, and no live-client run exists yet for `0.2.2`
+  (unreleased). Clean-room `--warmup` runs do not exercise a client, and GUI clients often do not
+  inherit `HF_HOME` or `FASTEMBED_CACHE_DIR` from a shell, so those must be set in the client's
+  own `env` block.
 - This guide does not record a passing Windows run of
   `store::tests::external_commits_during_concurrent_use_never_duplicate_results` on the tagged
-  commit, which is what would confirm the `0.2.1` busy-timeout and retry change (see
+  `v0.2.1` commit, which is what would confirm the `0.2.1` busy-timeout and retry change (see
   `CHANGELOG.md`, `[0.2.1]`, Fixed).
 
 Any further fix needs a new version: registries never accept the same version twice, and a
@@ -223,7 +248,7 @@ Order matters because each later step checks or depends on the earlier one:
    (OIDC + PEP 740 provenance attestations) and waits for
    `https://pypi.org/pypi/memoire-engine/<version>/json` to return HTTP 200; once approved,
    `publish-pypi-mcp` then publishes the `memoire-mcp` wheel and sdist (which depend on the
-   `memoire-engine` range in `mcp-server/pyproject.toml`, currently `>=0.2.1,<0.3.0`, and require
+   `memoire-engine` range in `mcp-server/pyproject.toml`, currently `>=0.2.2,<0.3.0` in this tree, and require
    `mcp-name: io.github.tazwaryayyyy/memoire-mcp` in the README).
 2. **crates.io (manual)**: publish `memoire-engine` (`cargo publish --dry-run --locked` first,
    then `cargo publish --locked`).

@@ -5,16 +5,17 @@ document states what its security boundaries are, and just as importantly what t
 not. It was written from reading the code at commit `473437c` on `main` (`v0.1.1`); the notes on
 `memoire_unquarantine` and maintenance pruning were added from the `0.2.0` source (`eb81e18`, tag
 `v0.2.0`), and the maintenance notes were updated for `0.2.1` (`f0845fb`, tag `v0.2.1`, the
-current release).
+latest published release) and the `0.2.2` source tree (`8d92a53`, unreleased).
 The project has **not** had an external security audit or penetration test; a full
 `cargo audit` was not part of this document's verification.
 
 ## Supported Versions
 
-`0.2.1` (alpha) is the current release on PyPI (`memoire-engine`, `memoire-mcp`), crates.io
-(`memoire-engine`) and the Official MCP Registry (published 2026-12-18, tag `v0.2.1`);
-`0.1.0`, `0.1.1`, `0.1.2` and `0.2.0` are superseded. Only `0.2.x` (currently `0.2.1`) and
-the current tip of `main` receive fixes. Published versions
+`0.2.1` (alpha) is the latest **published** release on PyPI (`memoire-engine`, `memoire-mcp`),
+crates.io (`memoire-engine`) and the Official MCP Registry (published 2026-12-18, tag `v0.2.1`);
+`0.2.2` is prepared **in this source tree and is not yet published**.
+`0.1.0`, `0.1.1`, `0.1.2` and `0.2.0` are superseded. Only `0.2.x` (currently `0.2.1` published,
+`0.2.2` unreleased) and the current tip of `main` receive fixes. Published versions
 are immutable and are not backported: a fix ships as a new version, and a fix made on `main` is
 not in a published release until such a version is released.
 
@@ -89,8 +90,9 @@ anything that can read the process environment.
 `dashboard/` is a Next.js development UI (`npm run dev` runs `next dev -H 127.0.0.1`).
 Its API routes apply `dashboard/src/lib/localGuard.ts` (Host, Origin, `Sec-Fetch-Site`
 and JSON content type checks), forward `MEMOIRE_API_TOKEN` to `memoire-server` when set,
-and only touch directories listed in `MEMOIRE_ALLOWED_PATHS`; with that variable empty
-no directory is allowed. The destructive `clear` action was removed from the UI. A
+and only touch directories listed in `MEMOIRE_ALLOWED_PATHS` (when unset or empty, only the
+repository root — the parent of `dashboard/` — is allowed). The destructive `clear` action was
+removed from the UI. A
 production deployment (`next start`, a reverse proxy, a non-loopback host) has **not**
 been evaluated and is unsupported.
 
@@ -119,12 +121,18 @@ been evaluated and is unsupported.
 
 `Memoire::import_namespace` defaults to `ImportTrust::Reset`: only `content` is read,
 it goes through the normal `remember()` pipeline and is re-embedded, and snapshot
-metadata (`trust_ema`, `reinforcement_count`, `importance_base`, `confidence`,
-`created_at`) is ignored. Restoring metadata requires an explicit opt-in
+metadata (`trust_ema`, `reinforcement_count`, `failure_count`, `importance_base`, `confidence`,
+`created_at`, `store_state`) is ignored. Restoring metadata requires an explicit opt-in
 (`ImportTrust::PreserveBounded`, Python `preserve_trust=True`, CLI `--preserve-trust`,
-or the server's admin-gated `preserve_trust`). The restored values are clamped to
-bounds, but "bounded" is not "verified": a hostile snapshot can still claim maximum
-in-range trust. Use opt-in only for snapshots you exported yourself.
+or the HTTP server's admin-gated `preserve_trust`; MCP `memoire_import` always resets trust).
+In the `0.2.2` tree, `PreserveBounded` applies clamped metadata atomically at insert time via
+`ingest_with_source` (skipping `corroborate_shadow`), preserves `failure_count` and
+`"quarantined"` snapshot state, rejects `"active"` / `"trial"` snapshot claims (never elevating
+trust or bypassing admission gating), keeps `"rejected"` / `"quarantined"` rows in place,
+transitions `QualityGate` `"shadow"` / `"probationary"` rows to `"quarantined"` when counts
+imply quarantine or the snapshot marks them quarantined, and defers contradiction checks until
+the entry's chunks commit. "Bounded" is still not "verified": a hostile snapshot can claim
+maximum in-range counts, so use opt-in only for snapshots you exported yourself.
 
 ## Data on Disk, Deletion and Retention
 
@@ -140,16 +148,18 @@ in-range trust. Use opt-in only for snapshots you exported yourself.
   therefore remain in free pages of the database file and in the WAL until overwritten.
   Contradiction resolution is not an immediate delete: a loser judged by the lexical
   heuristic is **quarantined** and kept by that step; a loser judged by an ONNX NLI model is
-  **archived**, and maintenance pruning later deletes archived rows (after seven days).
+  **archived**, and maintenance pruning later deletes archived rows seven days after archival
+  (`COALESCE(archived_at, created_at)`).
   Maintenance (opt-in) also deletes rows older than 30 days that have no reinforcement and an
-  ingest score below 0.12. `0.2.1` skips quarantined rows in that rule (`0.2.0` and
+  ingest score below 0.12. `0.2.1` and later skip quarantined rows in that rule (`0.2.0` and
   earlier included them), so a quarantined row stays on disk until you `forget` or `clear` it.
   If you must remove data from disk, stop all Memoire processes and then, for example,
   run `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;` with the `sqlite3` CLI, or export the
   wanted namespace and import it into a fresh file. Backups, filesystem snapshots and SSD
   wear-levelling are outside Memoire's control. These commands are a pointer, not a
   guarantee, and were not run as part of writing this document.
-- **Exports** (`export`, `memoire_export`, `/export`) write full memory content in plain
+- **Exports** (`export`, `export_namespace_full`, `memoire_export` including
+  `include_quarantined=True`, `/export`) write full memory content in plain
   JSON to wherever you direct them.
 
 ## Supply Chain
@@ -165,10 +175,10 @@ in-range trust. Use opt-in only for snapshots you exported yourself.
   Runtime; it is not a legal review.
 - Python dependencies for source checkouts of the MCP server are pinned in
   `mcp-server/uv.lock` (`uv sync --locked`). The published `memoire-mcp` packages do not
-  use that lockfile: `0.1.0` declares `mcp[cli]==1.27.1`, `0.1.1`, `0.1.2`, `0.2.0` and `0.2.1`
-  declare `mcp[cli]>=1.30.0,<2`, and their other dependencies resolve at install time. Dependency
-  advisories that affect a published artifact can only be addressed by publishing a new
-  version.
+  use that lockfile: `0.1.0` declares `mcp[cli]==1.27.1`, and `0.1.1` through `0.2.2`
+  declare `mcp[cli]>=1.30.0,<2` (`0.2.2` is unreleased in this source tree), and their other
+  dependencies resolve at install time. Dependency advisories that affect a published artifact
+  can only be addressed by publishing a new version.
 - November 2026 dependency remediation updated `mcp[cli]>=1.30.0,<2` and
   `mcp-server/uv.lock`, patched TLS/crypto dependencies in `Cargo.lock`, and audited
   `pyo3 0.21.2` source, confirming the three RustSec/GHSA advisories are unreachable in

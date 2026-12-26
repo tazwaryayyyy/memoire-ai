@@ -5,17 +5,125 @@ All notable changes to Memoire will be documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/).
 
-> **Release status:** `0.2.1` (alpha) is the latest published release (2026-12-18, tag `v0.2.1`,
-> commit `f0845fb`; see `docs/RELEASE.md`, Published Releases, for provenance). The `[0.2.1]`
-> section holds the entries that landed after the `v0.2.0` tag, `[0.2.0]` those after the `v0.1.2`
-> tag, `[0.1.2]` those after the `v0.1.1` tag, and `[0.1.1]` those after the `v0.1.0` tag (see
-> README Known Limitation 5 for how the published `0.1.0` artifacts differ from each other). The
-> pre-publication milestones at the bottom (including an older one also numbered `0.2.0`, and a
-> `0.3.0`) were never published and are unrelated to the published versions.
+> **Release status:** `0.2.1` (alpha) is the latest **published** release (2026-12-18, tag
+> `v0.2.1`, commit `f0845fb`; see `docs/RELEASE.md`, Published Releases, for provenance).
+> `0.2.2` is prepared **in this source tree and is not yet published** to PyPI, crates.io, or
+> the Official MCP Registry. The `[0.2.2]` section covers changes since `v0.2.1` (`f0845fb..8d92a53`,
+> including this release-prep pass). The `[0.2.1]` section holds the entries that landed after the
+> `v0.2.0` tag, `[0.2.0]` those after the `v0.1.2` tag, `[0.1.2]` those after the `v0.1.1` tag,
+> and `[0.1.1]` those after the `v0.1.0` tag (see README Known Limitation 5 for how the published
+> `0.1.0` artifacts differ from each other). The pre-publication milestones at the bottom
+> (including an older one also numbered `0.2.0`, and a `0.3.0`) were never published and are
+> unrelated to the published versions.
 
 ---
 
 ## [Unreleased]
+
+## [0.2.2] — Unreleased
+
+Prepared in this source tree on top of `main` (`8d92a53`) covering changes since `v0.2.1`
+(`f0845fb..8d92a53`, including commits `7d6854f`, `e178f69`, `51a918f`, and this release-prep
+pass). **`0.2.2` is not yet published** to PyPI, crates.io, or the Official MCP Registry; `0.2.1`
+remains the latest published release.
+
+### Upgrade notes (behaviour changes)
+- **`memoire-mcp` requires `memoire-engine>=0.2.2,<0.3.0`** (was `>=0.2.1,<0.3.0`).
+- **Minimum supported Rust version is declared:** `rust-version = "1.88"` in `Cargo.toml`.
+- **`archived_at` column added in `ensure_quality_columns`** (`src/store.rs`): existing databases
+  are upgraded in place with `ALTER TABLE memories ADD COLUMN archived_at INTEGER` (no
+  `user_version` bump; stays `4`). Maintenance's 7-day archived-row cleanup now measures
+  `COALESCE(archived_at, created_at)` instead of `created_at` alone, so old superseded rows keep a
+  7-day grace period after archival.
+- **Contradiction resolution** (`src/quality.rs`, `src/store.rs`, `src/py_ffi.rs`):
+  - `compute_gravity_radius()` and `should_supersede()` compare unbounded gravity values (removing
+    the `[0.0, 1.0]` clamp that caused high-evidence ties) using undecayed `posterior_trust(rc, fc)`.
+  - `resolve_contradictions_detailed()` evaluates all conflicting rivals before mutating state
+    (preferring authoritative non-heuristic rivals over lexical ones, then higher gravity, newer
+    `created_at`, and higher `id`) so a losing target never leaves a weaker row superseded by a
+    dead id.
+  - Neutral-polarity target memories are now evaluated when an ONNX NLI model is attached
+    (`NliChecker::has_model()`); they are skipped only when no ONNX NLI model is available.
+  - Targets that are `superseded` or in ineligible states (`quarantined`, `probationary`,
+    `rejected`) are skipped with a structured `skipped_reason`.
+  - Python `resolve_contradictions()` and MCP `memoire_resolve_conflicts` now return the engine's
+    real boolean (`report.memory_exists && report.skipped_reason.is_none()`) instead of a
+    constant `True`.
+- **Atomic `ImportTrust::PreserveBounded` import** (`src/lib.rs`, `src/store.rs`):
+  - Routed through `ingest_with_source(..., skip_corroboration=true, defer_contradictions=true, Some(&imported_meta))`
+    and `Store::insert_with_quality_if_new_imported()`, skipping `corroborate_shadow()`.
+  - Preserves bounded `failure_count` and `"quarantined"` snapshot state while never accepting
+    snapshot claims of `"active"` or `"trial"` to elevate trust or bypass admission gating.
+  - `resolve_imported_state()` keeps `"rejected"` and `"quarantined"` rows in place, and
+    transitions `QualityGate` `"shadow"` / `"probationary"` rows to `"quarantined"` when counts
+    imply quarantine or the snapshot marks the row quarantined.
+  - Contradiction checks are deferred until after the entry's chunks are committed, and run only
+    for rows ending in `"active"`, `"trial"`, or `"shadow"`.
+- **`RecallAttribution` fields** (`src/lib.rs`): `semantic_score` now holds pure cosine similarity
+  (`raw_cos`), and `rank_score` holds the actual retrieval ranking score (`memory.score`).
+- **`mmr_rerank` relevance score** (`src/store.rs`): uses raw query cosine similarity (from the
+  embedding cache) for relevance scoring instead of the composite `memory.score`. Note: in
+  `src/store.rs`, `mmr_lambda >= 1.0` currently returns early with `candidates.truncate(top_k)`
+  (preserving `recall`'s blended ordering), while `mmr_lambda < 1.0` uses raw query cosine (which
+  may differ from `recall`'s blended score).
+
+### Added
+- **`export_namespace_full()`** across Rust (`src/store.rs`, `src/lib.rs`), PyO3 (`src/py_ffi.rs`),
+  Python SDK (`bindings/python/memoire_engine/client.py`), and MCP
+  `memoire_export(include_quarantined=False)` (`mcp-server/memoire_mcp/server.py`). Keeps
+  `memoire_export_version: 1` (Option A scope: includes non-archived `quarantined` rows,
+  `failure_count`, `store_state`, and `source_kind`; excludes archived/superseded history,
+  `feedback_events`, `prototype_checkpoints`, and internal/decay/session/variance fields
+  `last_accessed_at`, `trust_variance`, `trust_samples`, `trust_last_session_id`, `last_used_at`,
+  `ingestion_driver`). Against an older engine without `export_namespace_full()`, MCP
+  `memoire_export(include_quarantined=True)` returns error `unsupported_by_engine` without silent
+  fallback.
+- **Python SDK wrappers** (`bindings/python/memoire_engine/client.py`): `recall_reranked()` and
+  `resolve_contradictions_detailed()`.
+- **MCP `memoire_health`** (`mcp-server/memoire_mcp/server.py`): reports `server_version` and
+  `engine_version` via `_dist_version()`.
+- **Rust API additions:** `store::ConflictResolutionReport`, `NliChecker::has_model()`, and
+  `DefaultOracle::verify_weak_with_threshold()`.
+
+### Fixed
+- **Pre-embedding exact deduplication** (`src/lib.rs`): `ingest_with_source()` /
+  `remember_with_source()` filters intra-call and in-store duplicate BLAKE3 fingerprints before
+  calling `embed()`.
+- **`Store::search` / `Store::all` / `Store::sample_namespace`** (`src/store.rs`): batched
+  candidate hydration with bound parameters (500-id chunks), batched `last_used_at` updates inside
+  `BEGIN IMMEDIATE` via `with_write_connection` (unused `with_metadata_write_connection` removed),
+  full `Memory` trust/driver hydration, and `log::warn!` when `all()` or `sample_namespace()`
+  skips an unreadable row.
+- **Verified cache tracking on insert** (`src/store.rs`): `insert_row()` inserts into
+  `inner.verified` when `has_evidence` (`s + f > 0`) is true.
+- **WASM timestamp safety** (`src/quality.rs`): `quality::now_ts()` returns `0` on `wasm32`
+  instead of calling `SystemTime::now()` and panicking.
+- **Whole-word evidence & Unicode attribution** (`src/quality.rs`): `extract_features()` matches
+  single-word evidence terms as whole words (so `tested` does not match `untested` or
+  `contested`), and `distinctive_tokens()` splits on non-Unicode-alphanumeric characters and
+  lowercases Unicode tokens.
+- **CLI** (`src/bin/cli.rs`): propagates stdin read errors for `remember -` and `import -`,
+  includes `-wal`/`-shm` sidecar sizes in `info`, and guards `score_bar()` against `NaN`/`Inf`
+  scores.
+- **MCP status size** (`mcp-server/memoire_mcp/server.py`): `_db_size_bytes()` includes `-wal`
+  and `-shm` sidecar files when present.
+- **Dashboard** (`dashboard/`): 2 MiB tail reads on `~/.memoire/logs/mcp-server.jsonl` in both
+  `/api/logs` and `/api/databases`, `ns` query parameter support on `GET /api/databases`, and
+  `semver` remediation for `GHSA-rfgr-cjwv-66j6` (0 npm vulnerabilities).
+
+### Changed
+- Release prep: bumped manifests to `0.2.2` (`Cargo.toml`, `bindings/python/pyproject.toml`,
+  `bindings/python/memoire_engine/__init__.py`, `mcp-server/pyproject.toml`,
+  `mcp-server/server.json`; `Cargo.lock` updated `memoire-engine` only and `mcp-server/uv.lock` updated `memoire-engine` and `memoire-mcp` only), trimmed macOS `py3.10` from the
+  `smoke-wheels` matrix in `.github/workflows/release.yml` (wheel is `cp310-abi3`; macOS still
+  smoke-tests `py3.13`, and Ubuntu/Windows test both `3.10` and `3.13`), updated
+  `.github/ISSUE_TEMPLATE/bug_report.yml` placeholders to `0.2.2`, and synced documentation
+  (`README.md`, `docs/ARCHITECTURE.md`, `docs/RELEASE.md`, `docs/FFI_GUIDE.md`, `SECURITY.md`,
+  `CONTRIBUTING.md`, `bindings/python/README.md`, `mcp-server/README.md`, `dashboard/README.md`).
+- **Unchanged since `v0.2.1`:** the C ABI (`include/memoire.h`, `src/ffi.rs`), SQLite
+  `user_version` (`4`) and `migrations/`, third-party dependencies in `Cargo.lock` (`chacha20`,
+  `der`, `pin-project-lite` frozen at `8d92a53`), `eval/`, and retrieval/trust defaults (`P_base`,
+  no discounting, `trial_cap=1`, same thresholds). **No accuracy improvement is claimed for `0.2.2`.**
 
 ## [0.2.1] — 2026-12-18
 
