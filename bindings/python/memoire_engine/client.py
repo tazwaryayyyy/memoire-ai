@@ -263,8 +263,10 @@ class Memoire:
         Args:
             query: Natural language question or keyword phrase.
             top_k: Maximum number of results to return (default 5).
-            mmr_lambda: ``1.0`` is pure query cosine similarity (may differ from :meth:`recall`, which blends cosine, trust, and recency), ``0.0``
-                is pure diversity; default 0.5. Must be within [0.0, 1.0].
+            mmr_lambda: ``1.0`` returns the truncated :meth:`recall` order directly (cosine, trust,
+                and recency); values ``< 1.0`` use pure query cosine similarity for relevance
+                (which may differ from :meth:`recall`), and ``0.0`` is pure diversity; default 0.5.
+                Must be within [0.0, 1.0].
         """
         impl = self._native()
         if not isinstance(query, str):

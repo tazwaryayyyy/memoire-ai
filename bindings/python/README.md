@@ -3,13 +3,15 @@
 Python bindings for the Memoire semantic memory engine, built as a PyO3
 extension with maturin. Import name: `memoire_engine`.
 
-This README describes `0.2.1`, the latest release on PyPI (published 2026-12-18; tag `v0.2.1`).
-It supersedes `0.1.0` to `0.2.0`. `0.2.1` changes: text with fenced code keeps its prose, SQLite
-busy retries, quarantined memories spared by maintenance (see `CHANGELOG.md`).
+`0.2.1` is the latest release on PyPI (published 2026-12-18; tag `v0.2.1`).
+`0.2.2` is prepared **in this source tree and is not yet published** (adds `recall_reranked()`,
+`resolve_contradictions_detailed()`, `export_namespace_full()`, atomic `PreserveBounded` import,
+and real boolean return from `resolve_contradictions()`; see `CHANGELOG.md`).
 
 Published wheels are prebuilt `cp310-abi3` for Linux `x86_64`
 (`manylinux_2_28`), macOS `arm64` and Windows `x86_64` (Python 3.10+). There is no sdist, so
-`memoire-engine>=0.2.1,<0.3.0` (the range `memoire-mcp` `0.2.1` requires) cannot be installed from
+`memoire-engine>=0.2.2,<0.3.0` (the range `memoire-mcp` `0.2.2` requires in this tree; published
+`0.2.1` requires `>=0.2.1,<0.3.0`) cannot be installed from
 PyPI on any other platform. The import name is `memoire_engine`; the unrelated PyPI project `memoire` is a different package, so
 do not install it expecting this one.
 
@@ -52,8 +54,16 @@ The optional LangChain and LlamaIndex adapters (`memoire_engine.adapters`) keep 
 handle open per instance since `0.2.0`. Call `close()` or use a `with` block before deleting the
 file (on Windows an open handle blocks that).
 
-`import_namespace(snapshot)` ignores trust metadata in the snapshot by default.
-Pass `preserve_trust=True` only to restore a snapshot you exported yourself.
+`m.recall_reranked(query, top_k=5)` wraps the optional cross-encoder reranker (falls back to
+regular recall ordering if no reranker is configured). `m.resolve_contradictions_detailed(memory_id)`
+returns the structured conflict resolution report dict, while `m.resolve_contradictions(memory_id)`
+returns a real boolean (`memory_exists` and not skipped).
+
+`m.export_namespace_full()` exports non-archived memories including `quarantined` rows and their
+`failure_count` (keeping `memoire_export_version: 1`; excludes archived/superseded history,
+`feedback_events`, and `prototype_checkpoints`). `import_namespace(snapshot)` ignores trust
+metadata in the snapshot by default. Pass `preserve_trust=True` only to restore a snapshot you
+exported yourself.
 
 Tests: `cd bindings/python && pytest tests/` (needs the extension built as above).
 `MEMOIRE_LIB` is not used by this package. See `docs/RELEASE.md` for releases.

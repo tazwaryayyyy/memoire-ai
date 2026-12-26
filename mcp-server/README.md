@@ -11,10 +11,11 @@ MCP stdio server for Memoire. Python package: `memoire_mcp`. Console script:
 uvx memoire-mcp          # or: pip install memoire-mcp
 ```
 
-This README describes `0.2.1`, the latest release on PyPI (published 2026-12-18; tag `v0.2.1`),
-which supersedes `0.1.0` to `0.2.0`. `memoire-mcp` `0.2.1` adds no tools (the admin-gated
-`memoire_unquarantine` arrived in `0.2.0`) and depends on `memoire-engine>=0.2.1,<0.3.0` (import
-name `memoire_engine`), which has prebuilt wheels only for Linux `x86_64` (`manylinux_2_28`), macOS
+`0.2.1` is the latest release on PyPI (published 2026-12-18; tag `v0.2.1`), which supersedes `0.1.0`
+to `0.2.0`. **`0.2.2` is prepared in this source tree and is not yet published**; it adds no tools
+(the admin-gated `memoire_unquarantine` arrived in `0.2.0`) and depends on
+`memoire-engine>=0.2.2,<0.3.0` (published `0.2.1` depends on `>=0.2.1,<0.3.0`; import name
+`memoire_engine`), which has prebuilt wheels only for Linux `x86_64` (`manylinux_2_28`), macOS
 `arm64` and Windows `x86_64` and no sdist, so installing `memoire-mcp` fails on other platforms
 unless you build from source (below). The unrelated PyPI project `memoire` must never be installed
 in its place.
@@ -237,11 +238,15 @@ freshly remembered one. At most 1000 memories per call. `memoire_forget` is not 
 
 ## Tool notes
 
-- `memoire_health` returns `status: "ready"`, `native_extension_available` and
+- `memoire_health` returns `status: "ready"`, `native_extension_available`,
   `model_loaded_in_process` (whether this server process has built a handle and so loaded the
-  model). It never opens a database, loads the model or downloads it. When the extension cannot
-  be imported it returns the usual `native_library_unavailable` error, with
-  `native_extension_available: false` under `error.details`.
+  model), `server_version`, and `engine_version` (added in the `0.2.2` tree). It never opens a
+  database, loads the model or downloads it. When the extension cannot be imported it returns the
+  usual `native_library_unavailable` error, with `native_extension_available: false` under
+  `error.details`.
+- `memoire_status` includes SQLite `-wal` and `-shm` sidecar sizes in `db_size_bytes`.
+- `memoire_resolve_conflicts` returns the engine's actual `resolved` boolean (`false` when the id
+  does not exist, is ineligible/superseded, or is skipped due to neutral polarity without ONNX NLI).
 - A `memoire_recall` that returns no memories also carries a `hint` string (an empty result is
   not proof that nothing relevant exists: the wrong database path or namespace, or the recall
   policy, are the usual causes). A recall that returns memories has no `hint` key.
@@ -263,6 +268,9 @@ freshly remembered one. At most 1000 memories per call. `memoire_forget` is not 
   count once.
 - `memoire_identify_gaps` `min_trust` defaults to the engine HINT threshold (0.40).
 - `memoire_export` returns `{"ok": true, "error": null, "snapshot": {...}}`; pass the
-  `snapshot` value to `memoire_import`.
+  `snapshot` value to `memoire_import`. Quarantined memories are excluded by default; pass
+  `include_quarantined=True` (backed by `export_namespace_full()`) to include non-archived
+  quarantined rows and their `failure_count` for backup/diagnostics (returns
+  `unsupported_by_engine` without silent fallback on older engines).
 
 See `docs/RELEASE.md` in the repository root for the release workflow.

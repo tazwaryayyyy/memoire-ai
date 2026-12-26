@@ -2,7 +2,11 @@
 
 How to call `libmemoire` from Python, Node.js, Go, Ruby, and C.
 
-> **New exports since P0.2:** `memoire_new_ns`, `memoire_reinforce_if_used`,
+> **Status:** `include/memoire.h` / C ABI parity is tested. The supported Python SDK
+> (`bindings/python/`, `memoire-engine`) is a PyO3 extension built with maturin, not ctypes.
+> `bindings/node/` and `bindings/go/` are **unmaintained / postponed**.
+>
+> **Exports added since P0.2:** `memoire_new_ns`, `memoire_reinforce_if_used`,
 > `memoire_penalize_if_used`, `memoire_resolve_contradictions`.
 > All declarations are in `include/memoire.h`.
 

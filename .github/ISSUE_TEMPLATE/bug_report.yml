@@ -26,7 +26,7 @@ body:
     attributes:
       label: Memoire version
       description: Exact version of each package you use. `pip show memoire-engine memoire-mcp`, or the commit SHA if built from source.
-      placeholder: e.g. memoire-engine 0.2.0, memoire-mcp 0.2.0
+      placeholder: e.g. memoire-engine 0.2.2, memoire-mcp 0.2.2
     validations:
       required: true
   - type: input
@@ -34,7 +34,7 @@ body:
     attributes:
       label: Exact install / launch command
       description: The command you ran to install or start Memoire, copied as typed.
-      placeholder: e.g. uvx memoire-mcp==0.2.0
+      placeholder: e.g. uvx memoire-mcp==0.2.2
     validations:
       required: true
   - type: input

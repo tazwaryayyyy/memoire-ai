@@ -6,8 +6,8 @@ Thanks for your interest! Memoire is an early-stage project and contributions ar
 
 ```bash
 # Clone
-git clone https://github.com/yourusername/memoire
-cd memoire
+git clone https://github.com/tazwaryayyyy/memoire-ai
+cd memoire-ai
 
 # Install Rust (if needed)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -29,26 +29,30 @@ make demo-python        # full demo (downloads model on first run)
 ```
 src/
   lib.rs          Public Rust API — struct Memoire
-  chunker.rs      Sliding-window text chunker
+  chunker.rs      Auto prose + AST/regex code chunker
   embedder.rs     fastembed/ONNX wrapper
-  store.rs        SQLite persistence + cosine search
+  store.rs        SQLite persistence + cosine/HNSW search
   ffi.rs          C-compatible extern "C" layer
+  py_ffi.rs       PyO3 Python extension layer
   error.rs        Unified error type
-  bin/cli.rs      memoire CLI binary
+  bin/cli.rs      memoire-cli binary
+  bin/memoire_server.rs  Local-only HTTP API server (experimental)
 tests/
   integration_test.rs   Full integration tests
 benches/
   core_bench.rs   Criterion performance benchmarks
 bindings/
-  python/         Python ctypes wrapper + pytest suite
-  node/           Node.js ffi-napi wrapper
-  go/             Go cgo binding
+  python/         PyO3 extension (built with maturin) + pytest suite
+  node/           Node.js ffi-napi wrapper (unmaintained / postponed)
+  go/             Go cgo binding (unmaintained / postponed)
+mcp-server/
+  memoire_mcp/    MCP stdio server (FastMCP) + pytest suite
 examples/
-  basic_usage.rs  Rust quick-start
-  agent_demo.py   Python multi-session demo
-  aider_plugin.py Aider integration
-  mcp_server.py   MCP tool server
-  openai_agent.py OpenAI function-calling demo
+  basic_usage.rs        Rust quick-start
+  agent_demo.py         Python ctypes C-FFI demo
+  aider_plugin.py       Aider integration
+  brutal_moment_demo.py Scripted trust/penalty demo (uses PyO3 package)
+  openai_agent.py       OpenAI function-calling demo
 docs/
   ARCHITECTURE.md Internal design docs
   FFI_GUIDE.md    Language-by-language FFI examples
@@ -67,7 +71,7 @@ docs/
 
 ## Code Standards
 
-- **Rust:** follow `rustfmt` defaults. `cargo clippy -- -D warnings` must pass clean.
+- **Rust:** follow `rustfmt` defaults. `cargo clippy --all-targets --all-features -- -D warnings` must pass clean.
 - **Python:** follow PEP 8. No type errors in public interfaces.
 - **Tests:** every new public function needs at least one unit test and one integration test.
 - **No unsafe without justification:** the FFI layer is the only place unsafe is expected. Add a `// SAFETY:` comment explaining the invariant.
@@ -85,7 +89,7 @@ docs/
 
 Please include:
 - OS and architecture (`uname -a` / `rustc --version`)
-- Memoire version (`cargo pkgid`)
+- Memoire version (`memoire-engine` / `memoire-mcp` version and commit SHA, or `cargo pkgid`)
 - Minimal reproduction case
 - Full error output with `RUST_LOG=debug`
 

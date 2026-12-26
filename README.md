@@ -7,6 +7,7 @@
 
 > **Status: alpha. `0.2.1` is the latest published release** (2026-12-18, tag `v0.2.1`), on [PyPI (`memoire-engine` / `memoire-mcp`)](https://pypi.org/project/memoire-mcp/), [crates.io (`memoire-engine`)](https://crates.io/crates/memoire-engine), and the [Official MCP Registry](https://registry.modelcontextprotocol.io/). It supersedes `0.1.0` to `0.2.0`
 > ([what changed](CHANGELOG.md); [provenance](docs/RELEASE.md#published-releases)).
+> **`0.2.2` is prepared in this source tree and is not yet published.**
 > Prebuilt Python wheels cover Linux `x86_64` (`manylinux_2_28`), macOS `arm64`, and
 > Windows `x86_64` only. The unrelated PyPI project `memoire` is a different package; do not
 > install it expecting this one.
@@ -15,6 +16,8 @@
 > empirically validated**. A pre-registered held-out run (Step 8d) did not show an
 > accuracy improvement: see [Evidence so far](#evidence-so-far) and
 > [Known Limitations](#known-limitations).
+
+Demo: [52s alpha overview](https://youtu.be/bFs3JKgCW0A) covering local SQLite storage, BLAKE3 deduplication, Beta trust updates, quarantine, and current benchmark limits (real `memoire-mcp` responses; scripted task outcomes).
 
 Memoire stores short lessons from agent runs in a local SQLite file, retrieves them by
 embedding similarity, and keeps a per-memory trust value that you can move up or down
@@ -86,7 +89,7 @@ tests only.
 | Dashboard (Next.js) | `dashboard/` | **Experimental, local-only** |
 | Node.js binding | `bindings/node/` | **Unmaintained / postponed** |
 | Go binding | `bindings/go/` | **Unmaintained / postponed** |
-| WASM | `--features wasm` | Only the pure-Rust `quality` module and chunker build; no store or embedder; `quality::now_ts()` uses `SystemTime::now()` and is expected to panic at runtime on `wasm32-unknown-unknown`. **Postponed.** |
+| WASM | `--features wasm` | Only the pure-Rust `quality` module and chunker build; no store or embedder; `quality::now_ts()` returns `0` on `wasm32-unknown-unknown` (no longer panics). **Postponed.** |
 
 ## Install
 
@@ -108,11 +111,10 @@ for Linux `x86_64` (`manylinux_2_28`), macOS `arm64`, and Windows `x86_64` (ther
 
 ## Build and Install (from source)
 
-Requirements: a Rust toolchain and a C linker (MSVC on Windows). No minimum
-supported Rust version is declared in `Cargo.toml`; the maintainer's last full local
-verification used Rust 1.100.0 on Windows x86_64 (MSVC). The build downloads a
-prebuilt ONNX Runtime (see [docs/RELEASE.md](docs/RELEASE.md)), so the **build** needs
-network access unless `ORT_LIB_LOCATION` is set.
+Requirements: `Rust >= 1.88` (`rust-version = "1.88"` in `Cargo.toml`) and a C linker (MSVC on
+Windows). The maintainer's last full local verification used Rust 1.100.0 on Windows x86_64 (MSVC).
+The build downloads a prebuilt ONNX Runtime (see [docs/RELEASE.md](docs/RELEASE.md)), so the
+**build** needs network access unless `ORT_LIB_LOCATION` is set.
 
 ```bash
 git clone https://github.com/tazwaryayyyy/memoire-ai
@@ -301,22 +303,27 @@ with Memoire("agent.db") as m:
     n         = m.remember("lesson text")                   # int (chunk count)
     ids       = m.remember_ids("lesson text")               # list[int]
     memories  = m.recall("query", top_k=5)
+    reranked  = m.recall_reranked("query", top_k=5)
     explained = m.recall_explained("query", top_k=5)
+    report    = m.resolve_contradictions_detailed(memories[0].id)
     ok        = m.reinforce_if_used(memories[0].id, "output", True)
     outcomes  = m.penalize_if_used([memories[0].id], failure_severity=1.0)
     m.recompute_prototypes()
     m.start_background_maintenance(interval_secs=300, threshold=10)
     deleted   = m.forget(memories[0].id)
     snapshot  = m.export_namespace()
+    full_snap = m.export_namespace_full()                   # includes quarantined rows
     m.import_namespace(snapshot)                            # preserve_trust=False by default
 ```
 
-`recall_mmr(query, top_k=5, mmr_lambda=0.5)` is wrapped by the high-level class. It
-reranks the live candidates returned by the default recall, so the default `trial_cap` of
-`1` applies to them: with no feedback history it can return at most one result. Pass
-`trial_cap=` to `Memoire(...)` to widen that. `recall_reranked` exists on the native class
-(`memoire_engine.memoire_engine.Memoire`) but is **not wrapped**; use Rust or the native
-class if you need it. `recall(..., include_hidden=True)` returns hidden rows too, and
+`recall_mmr(query, top_k=5, mmr_lambda=0.5)`, `recall_reranked(query, top_k=5)`,
+`export_namespace_full()`, and `resolve_contradictions_detailed(memory_id)` are wrapped by the
+high-level class. `recall_mmr` reranks the live candidates returned by default recall, so the
+default `trial_cap` of `1` applies to them: with no feedback history it can return at most one
+result. Pass `trial_cap=` to `Memoire(...)` to widen that. Inside `mmr_rerank`, relevance uses pure
+query cosine similarity when `mmr_lambda < 1.0` (which may differ from `recall`'s blended cosine,
+trust, and recency score); `mmr_lambda >= 1.0` currently returns the truncated `recall` order
+directly. `recall(..., include_hidden=True)` returns hidden rows too, and
 `reinforce_declared(memory_id, session_id=None)` records a success with no text gate.
 
 Thread safety: one `Memoire` instance may be shared between threads. The native handle
@@ -341,22 +348,25 @@ Run after each `remember()` for each new chunk, against live `trial`/`active` an
    reinforcement count, age) wins; between two unverified memories the newer one wins.
    Ingest importance is not consulted.
 4. The loser is hidden. Only a model-backed verdict **archives** it (`archived = 1`,
-   `superseded_by` set; maintenance deletes archived rows after seven days). A lexical-only
-   or `Legacy` verdict **quarantines** it instead: hidden from default recall, not
-   deleted by this step, restored with `unquarantine` (CLI: `memoire-cli unquarantine <ID>`; MCP:
-   `memoire_unquarantine`, admin-gated). Opt-in maintenance (`maintenance_pass`) leaves
-   quarantined rows alone since `0.2.1`; in `0.2.0` and earlier its 30-day low-importance
-   rule could delete them (see [Architecture](docs/ARCHITECTURE.md#background-maintenance-scheduler-component-6)). Restoring the loser does not resolve the
-   contradiction: **both memories are then live**, until you `forget` one or a later check
-   hides one again.
+   `archived_at` recorded, `superseded_by` set; maintenance deletes archived rows 7 days after
+   archival via `COALESCE(archived_at, created_at)`). A lexical-only or `Legacy` verdict
+   **quarantines** it instead: hidden from default recall, not deleted by this step, restored with
+   `unquarantine` (CLI: `memoire-cli unquarantine <ID>`; MCP: `memoire_unquarantine`, admin-gated).
+   Opt-in maintenance (`maintenance_pass`) leaves quarantined rows alone since `0.2.1`; in `0.2.0`
+   and earlier its 30-day low-importance rule could delete them (see
+   [Architecture](docs/ARCHITECTURE.md#background-maintenance-scheduler-component-6)). Restoring
+   the loser does not resolve the contradiction: **both memories are then live**, until you
+   `forget` one or a later check hides one again.
 
 Caveats: the lexical fallback is a keyword heuristic and will produce false positives and
-false negatives. If the new memory's polarity is neutral the check is skipped entirely, so an NLI
-model never sees that pair. Terms are matched as whole tokens after lowercasing and stripping
-punctuation around each token, so `disabled.` matches; multi-word terms such as `do not` must
-match a whole run of tokens, so `do nothing` does not. The winner is decided by feedback
-evidence (rule 3 above), not by ingest importance. There is no automated test against a real
-NLI model in this repository.
+false negatives. Targets that are `superseded`, `quarantined`, `probationary`, or `rejected` are
+skipped with a structured `skipped_reason`. Neutral-polarity target memories are evaluated when an
+ONNX NLI model is attached (`NliChecker::has_model()`); they are skipped only when no ONNX NLI
+model is attached. Terms are matched as whole tokens after lowercasing and stripping punctuation
+around each token, so `disabled.` matches; multi-word terms such as `do not` must match a whole
+run of tokens, so `do nothing` does not. The winner is decided by feedback evidence (rule 3
+above), not by ingest importance. There is no automated test against a real NLI model in this
+repository.
 
 ```rust
 use memoire::quality::{ContradictionMode, ScoringConfig};
@@ -383,12 +393,23 @@ read the file. See [SECURITY.md](SECURITY.md).
 
 ## Export / Import
 
-The snapshot is JSON containing `content` and metadata (`trust_ema` (legacy, ignored),
-`reinforcement_count`, `importance_base`, `confidence`, `created_at`). Quarantined memories
-are not exported. Embeddings are recomputed on import.
+Snapshots use `memoire_export_version: 1` (JSON) containing `content` and metadata (`trust_ema`
+(legacy, ignored), `reinforcement_count`, `failure_count`, `importance_base`, `confidence`,
+`created_at`, `store_state`, `source_kind`). By default `export_namespace()` / `memoire_export()`
+excludes quarantined rows. `export_namespace_full()` / `memoire_export(include_quarantined=True)`
+(added in the `0.2.2` tree, Option A `v1` scope) additionally includes non-archived `quarantined`
+rows and their `failure_count`, while still excluding archived/superseded history,
+`feedback_events`, `prototype_checkpoints`, and internal/decay/session/variance fields
+(`last_accessed_at`, `trust_variance`, `trust_samples`, `trust_last_session_id`, `last_used_at`,
+`ingestion_driver`). Embeddings are recomputed on import.
 **By default, import keeps only `content` and resets trust** (`ImportTrust::Reset`,
-`preserve_trust=False`, no `--preserve-trust`). Restoring metadata is opt-in and clamped
-to bounds; "bounded" does not mean "verified", so use it only for snapshots you exported.
+`preserve_trust=False`, no `--preserve-trust`). With explicit opt-in (`ImportTrust::PreserveBounded`),
+the `0.2.2` tree applies bounded metadata atomically at insert time (via `ingest_with_source`,
+skipping `corroborate_shadow`), preserves `failure_count` and `"quarantined"` snapshot state,
+rejects `"active"` / `"trial"` snapshot claims, transitions `QualityGate` `"shadow"` /
+`"probationary"` rows to `"quarantined"` when warranted, and defers contradiction checks until
+after the entry's chunks commit. "Bounded" does not mean "verified", so use opt-in only for
+snapshots you exported.
 
 ## MCP Server
 
@@ -455,6 +476,12 @@ process. Each (memory, `session_id`) pair is recorded durably in `feedback_event
 (`user_version` 4), so a repeat is refused even after other sessions have reinforced the same
 memory in between. A missing or blank session id is never deduplicated.
 
+`memoire_health` additionally reports `server_version` and `engine_version` (in the `0.2.2` tree).
+`memoire_status` includes SQLite `-wal` and `-shm` sidecar sizes in `db_size_bytes`.
+`memoire_resolve_conflicts` returns the engine's actual `resolved` boolean (`false` when the id
+does not exist, is ineligible/superseded, or is skipped due to neutral polarity without ONNX NLI).
+`memoire_export(include_quarantined=True)` uses `export_namespace_full()` and returns
+`unsupported_by_engine` (without silent fallback) against older engines lacking that method.
 `MEMOIRE_TRIAL_CAP` (non-negative integer; an invalid value stops the server with exit
 code `2`) overrides the engine's `trial_cap`. The engine default is `1`: with no feedback
 history every memory is unverified, so a recall returns at most one result. Raise it if
@@ -563,9 +590,9 @@ Model `gemini-3.5-flash-lite`, temperature 0, 12 unseen task families x 12 sessi
 - A diagnostic on the development families found that models asked to flag outdated notes
   tended to flag the valid replacement rather than the stale note (trust-authority bias), so
   nothing is hidden or demoted on a model's say-so.
-- **`0.2.0` and `0.2.1` keep `P_base` (no discounting) as the only behaviour, with no flag for
-  the other rule, and make no default accuracy claim.** `0.2.1` changes no retrieval or trust
-  default.
+- **`0.2.0`, `0.2.1`, and the `0.2.2` source tree keep `P_base` (no discounting) as the only
+  behaviour, with no flag for the other rule, and make no default accuracy claim.** Neither `0.2.1`
+  nor the `0.2.2` tree changes any retrieval or trust default.
 
 ## Known Limitations
 
@@ -607,15 +634,15 @@ Model `gemini-3.5-flash-lite`, temperature 0, 12 unseen task families x 12 sessi
    Registry still links to the old `Memorie-AI` repository name (GitHub redirects it), and PyPI
    `memoire-mcp` `0.1.0` pins `mcp[cli]==1.27.1` exactly. `0.1.1` and `0.1.2` metadata use the
    `memoire-ai` URLs and `mcp[cli]>=1.30.0,<2`.
-6. **Python wrapper gap:** `recall_reranked` is not wrapped. (Since `0.2.0` the
-   `memoire_engine.adapters` classes keep one handle open instead of reopening per query, and
-   default handles in a process share one embedding model.)
+6. **Adapter lifecycle:** since `0.2.0` the `memoire_engine.adapters` classes keep one handle
+   open instead of reopening per query, and default handles in a process share one embedding
+   model. Call `close()` or use a `with` block before deleting or moving the database file.
 7. Other known debt: a heavily reinforced memory that has gone stale is slow to lose its
    place (with 20 successes it takes 32 failures to quarantine it, `2f > 3s + 2`);
-   `resolve_contradictions_for_id` skips new memories whose polarity is
-   neutral; there is no automated test with a real NLI model; the MCP server uses one
-   session id per process, so a memory can be reinforced at most once per server process; some
-   source comments contain mojibake.
+   without an attached ONNX NLI model, `resolve_contradictions_detailed` skips target memories
+   whose polarity is neutral; there is no automated test with a real NLI model; the MCP server
+   uses one session id per process, so a memory can be reinforced at most once per server process;
+   some source comments contain mojibake.
 8. **Mixed prose and code is split into separate memories.** `ChunkerMode::Auto` (the default)
    cuts the input at triple-backtick fences. Text outside a fence is chunked as prose; the body
    of each fence is chunked as code (syntax tree for Python, Rust, JavaScript and TypeScript

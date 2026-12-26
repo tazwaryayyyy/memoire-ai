@@ -1,36 +1,34 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Memoire Dashboard (Experimental, Local-Only)
 
-## Getting Started
+Local Next.js development UI for inspecting Memoire SQLite databases and MCP telemetry logs.
+**Production deployment (`next start`, reverse proxies, or non-loopback binding) is unsupported**
+(see [`../SECURITY.md`](../SECURITY.md)).
 
-First, run the development server:
+## Prerequisites
+
+Start the local-only `memoire-server` first (`127.0.0.1:6779` by default):
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+./target/release/memoire-server
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Environment Variables
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+| Variable | Default | Purpose |
+|---|---|---|
+| `MEMOIRE_SERVER_URL` | `http://localhost:6779` | Base URL for `memoire-server`. |
+| `MEMOIRE_ALLOWED_PATHS` | Repository root (parent of `dashboard/`) | Comma-separated directories the dashboard API routes may access. |
+| `MEMOIRE_API_TOKEN` | Unset | Optional Bearer token forwarded to `memoire-server` when set. |
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Development
 
-## Learn More
+```bash
+npm ci
+npx tsc --noEmit
+npm test
+npm run dev   # runs `next dev -H 127.0.0.1`, open http://127.0.0.1:3000
+```
 
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+API routes apply loopback `Host`/`Origin`/`Sec-Fetch-Site` and JSON `Content-Type` checks
+(`src/lib/localGuard.ts`), read up to a 2 MiB tail of `~/.memoire/logs/mcp-server.jsonl`, and
+accept `?ns=<namespace>` on `GET /api/databases`. The destructive `clear` action is disabled.

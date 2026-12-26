@@ -2512,7 +2512,8 @@ impl Store {
     /// Archive superseded rows and prune stale ones. Strictly scoped to
     /// `self.namespace`: another namespace sharing the same SQLite file is never touched.
     ///
-    /// Two rules delete rows: archived rows more than 7 days after creation, and live,
+    /// Two rules delete rows: archived rows more than 7 days after archival
+    /// (COALESCE(archived_at, created_at)), and live,
     /// unsuperseded rows more than 30 days old with `reinforcement_count = 0` and
     /// `importance_base < 0.12`. The second rule skips `store_state = 'quarantined'`: a
     /// quarantined row is hidden but recoverable with [`Self::unquarantine`], and
