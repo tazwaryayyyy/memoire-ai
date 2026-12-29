@@ -11,10 +11,9 @@ MCP stdio server for Memoire. Python package: `memoire_mcp`. Console script:
 uvx memoire-mcp          # or: pip install memoire-mcp
 ```
 
-`0.2.1` is the latest release on PyPI (published 2026-12-18; tag `v0.2.1`), which supersedes `0.1.0`
-to `0.2.0`. **`0.2.2` is prepared in this source tree and is not yet published**; it adds no tools
-(the admin-gated `memoire_unquarantine` arrived in `0.2.0`) and depends on
-`memoire-engine>=0.2.2,<0.3.0` (published `0.2.1` depends on `>=0.2.1,<0.3.0`; import name
+`0.2.2` is the latest release on PyPI (published 2026-12-29; tag `v0.2.2`), which supersedes `0.1.0`
+to `0.2.1`. It adds no tools (the admin-gated `memoire_unquarantine` arrived in `0.2.0`) and depends
+on `memoire-engine>=0.2.2,<0.3.0` (import name
 `memoire_engine`), which has prebuilt wheels only for Linux `x86_64` (`manylinux_2_28`), macOS
 `arm64` and Windows `x86_64` and no sdist, so installing `memoire-mcp` fails on other platforms
 unless you build from source (below). The unrelated PyPI project `memoire` must never be installed
@@ -128,7 +127,7 @@ above have not been tested with `uvx`. For `0.2.1`, a `uvx` configuration was ru
 MCP client (`remember`, `recall`, restart the client, `recall`): Claude Desktop on Windows is verified
 (see [`docs/testing/claude-desktop-windows-0.2.1.md`](../docs/testing/claude-desktop-windows-0.2.1.md));
 Claude Code and Cursor are not yet verified live on `0.2.1`. No other client or published version
-has a recorded live-client run.
+(including `0.2.2`) has a recorded live-client run.
 
 ### `MEMOIRE_TRIAL_CAP`
 
@@ -240,7 +239,7 @@ freshly remembered one. At most 1000 memories per call. `memoire_forget` is not 
 
 - `memoire_health` returns `status: "ready"`, `native_extension_available`,
   `model_loaded_in_process` (whether this server process has built a handle and so loaded the
-  model), `server_version`, and `engine_version` (added in the `0.2.2` tree). It never opens a
+  model), `server_version`, and `engine_version` (added in `0.2.2`). It never opens a
   database, loads the model or downloads it. When the extension cannot be imported it returns the
   usual `native_library_unavailable` error, with `native_extension_available: false` under
   `error.details`.
