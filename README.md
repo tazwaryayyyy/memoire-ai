@@ -5,9 +5,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Build](https://github.com/tazwaryayyyy/memoire-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/tazwaryayyyy/memoire-ai/actions)
 
-> **Status: alpha. `0.2.1` is the latest published release** (2026-12-18, tag `v0.2.1`), on [PyPI (`memoire-engine` / `memoire-mcp`)](https://pypi.org/project/memoire-mcp/), [crates.io (`memoire-engine`)](https://crates.io/crates/memoire-engine), and the [Official MCP Registry](https://registry.modelcontextprotocol.io/). It supersedes `0.1.0` to `0.2.0`
+> **Status: alpha. `0.2.2` is the latest published release** (2026-12-29, tag `v0.2.2`), on [PyPI (`memoire-engine` / `memoire-mcp`)](https://pypi.org/project/memoire-mcp/), [crates.io (`memoire-engine`)](https://crates.io/crates/memoire-engine), and the [Official MCP Registry](https://registry.modelcontextprotocol.io/). It supersedes `0.1.0` to `0.2.1`
 > ([what changed](CHANGELOG.md); [provenance](docs/RELEASE.md#published-releases)).
-> **`0.2.2` is prepared in this source tree and is not yet published.**
 > Prebuilt Python wheels cover Linux `x86_64` (`manylinux_2_28`), macOS `arm64`, and
 > Windows `x86_64` only. The unrelated PyPI project `memoire` is a different package; do not
 > install it expecting this one.
@@ -80,9 +79,9 @@ tests only.
 
 | Component | Path | Status |
 |---|---|---|
-| Rust core (`memoire-engine`, lib name `memoire`) | `src/` | **Supported** (`crates.io` `0.2.1`) |
-| Python SDK (`memoire-engine`, `import memoire_engine`) | `bindings/python/` | **Supported** (PyPI `0.2.1`: Linux `x86_64`, macOS `arm64`, Windows `x86_64`) |
-| MCP server (`memoire-mcp`, `python -m memoire_mcp`) | `mcp-server/` | **Supported** (PyPI `0.2.1` & Official MCP Registry) |
+| Rust core (`memoire-engine`, lib name `memoire`) | `src/` | **Supported** (`crates.io` `0.2.2`) |
+| Python SDK (`memoire-engine`, `import memoire_engine`) | `bindings/python/` | **Supported** (PyPI `0.2.2`: Linux `x86_64`, macOS `arm64`, Windows `x86_64`) |
+| MCP server (`memoire-mcp`, `python -m memoire_mcp`) | `mcp-server/` | **Supported** (PyPI `0.2.2` & Official MCP Registry) |
 | CLI (`memoire-cli`) | `src/bin/cli.rs` | Secondary: tested, built from source |
 | C FFI (`libmemoire`, `include/memoire.h`) | `src/ffi.rs` | Secondary: header/ABI parity is tested; the Node and Go wrappers on top of it are not maintained. See [docs/FFI_GUIDE.md](docs/FFI_GUIDE.md) |
 | HTTP server (`memoire-server`) | `src/bin/memoire_server.rs` | **Experimental, local-only** (loopback bind, no option to change it) |
@@ -105,7 +104,7 @@ pip install memoire-engine    # import memoire_engine
 cargo add memoire-engine
 ```
 
-These commands install `0.2.1`, the latest published release. Prebuilt PyPI wheels exist only
+These commands install `0.2.2`, the latest published release. Prebuilt PyPI wheels exist only
 for Linux `x86_64` (`manylinux_2_28`), macOS `arm64`, and Windows `x86_64` (there is no
 `memoire-engine` sdist on PyPI). Other platforms must build from source below.
 
@@ -160,7 +159,7 @@ with Memoire("agent.db", namespace="billing-agent") as m:
 
 ### Rust
 
-Published on crates.io as `memoire-engine` (`0.2.1`; `cargo add memoire-engine`). The library
+Published on crates.io as `memoire-engine` (`0.2.2`; `cargo add memoire-engine`). The library
 target is named `memoire`:
 
 ```rust
@@ -397,14 +396,14 @@ Snapshots use `memoire_export_version: 1` (JSON) containing `content` and metada
 (legacy, ignored), `reinforcement_count`, `failure_count`, `importance_base`, `confidence`,
 `created_at`, `store_state`, `source_kind`). By default `export_namespace()` / `memoire_export()`
 excludes quarantined rows. `export_namespace_full()` / `memoire_export(include_quarantined=True)`
-(added in the `0.2.2` tree, Option A `v1` scope) additionally includes non-archived `quarantined`
+(added in `0.2.2`, Option A `v1` scope) additionally includes non-archived `quarantined`
 rows and their `failure_count`, while still excluding archived/superseded history,
 `feedback_events`, `prototype_checkpoints`, and internal/decay/session/variance fields
 (`last_accessed_at`, `trust_variance`, `trust_samples`, `trust_last_session_id`, `last_used_at`,
 `ingestion_driver`). Embeddings are recomputed on import.
 **By default, import keeps only `content` and resets trust** (`ImportTrust::Reset`,
 `preserve_trust=False`, no `--preserve-trust`). With explicit opt-in (`ImportTrust::PreserveBounded`),
-the `0.2.2` tree applies bounded metadata atomically at insert time (via `ingest_with_source`,
+`0.2.2` applies bounded metadata atomically at insert time (via `ingest_with_source`,
 skipping `corroborate_shadow`), preserves `failure_count` and `"quarantined"` snapshot state,
 rejects `"active"` / `"trial"` snapshot claims, transitions `QualityGate` `"shadow"` /
 `"probationary"` rows to `"quarantined"` when warranted, and defers contradiction checks until
@@ -442,7 +441,7 @@ Client configuration (any MCP stdio client; point at the virtualenv's script):
 themselves been verified in a live MCP client. Claude Desktop on Windows is verified on `0.2.1`
 with a `uvx` configuration (see
 [`docs/testing/claude-desktop-windows-0.2.1.md`](docs/testing/claude-desktop-windows-0.2.1.md) and
-[`BETA_TESTING.md`](BETA_TESTING.md)); Claude Code and Cursor are not yet verified live on `0.2.1`.
+[`BETA_TESTING.md`](BETA_TESTING.md)); Claude Code and Cursor are not yet verified live on `0.2.1`, and no live-client run exists yet for `0.2.2`.
 Copy-paste setup for Claude Code
 (`claude mcp add ...`) and Cursor (`mcp.json`) is in [mcp-server/README.md](mcp-server/README.md).
 Setting `FASTEMBED_CACHE_DIR` (or `HF_HOME`)
@@ -476,7 +475,7 @@ process. Each (memory, `session_id`) pair is recorded durably in `feedback_event
 (`user_version` 4), so a repeat is refused even after other sessions have reinforced the same
 memory in between. A missing or blank session id is never deduplicated.
 
-`memoire_health` additionally reports `server_version` and `engine_version` (in the `0.2.2` tree).
+`memoire_health` additionally reports `server_version` and `engine_version` (added in `0.2.2`).
 `memoire_status` includes SQLite `-wal` and `-shm` sidecar sizes in `db_size_bytes`.
 `memoire_resolve_conflicts` returns the engine's actual `resolved` boolean (`false` when the id
 does not exist, is ineligible/superseded, or is skipped due to neutral polarity without ONNX NLI).
@@ -590,9 +589,9 @@ Model `gemini-3.5-flash-lite`, temperature 0, 12 unseen task families x 12 sessi
 - A diagnostic on the development families found that models asked to flag outdated notes
   tended to flag the valid replacement rather than the stale note (trust-authority bias), so
   nothing is hidden or demoted on a model's say-so.
-- **`0.2.0`, `0.2.1`, and the `0.2.2` source tree keep `P_base` (no discounting) as the only
+- **`0.2.0`, `0.2.1`, and `0.2.2` keep `P_base` (no discounting) as the only
   behaviour, with no flag for the other rule, and make no default accuracy claim.** Neither `0.2.1`
-  nor the `0.2.2` tree changes any retrieval or trust default.
+  nor `0.2.2` changes any retrieval or trust default.
 
 ## Known Limitations
 

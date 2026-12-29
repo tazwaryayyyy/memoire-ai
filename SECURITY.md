@@ -4,18 +4,17 @@ Memoire is a pre-release (alpha), local-first library and tool set. This
 document states what its security boundaries are, and just as importantly what they are
 not. It was written from reading the code at commit `473437c` on `main` (`v0.1.1`); the notes on
 `memoire_unquarantine` and maintenance pruning were added from the `0.2.0` source (`eb81e18`, tag
-`v0.2.0`), and the maintenance notes were updated for `0.2.1` (`f0845fb`, tag `v0.2.1`, the
-latest published release) and the `0.2.2` source tree (`8d92a53`, unreleased).
+`v0.2.0`), and the maintenance notes were updated for `0.2.1` (`f0845fb`, tag `v0.2.1`) and
+`0.2.2` (`a2b10f9`, tag `v0.2.2`, the latest published release).
 The project has **not** had an external security audit or penetration test; a full
 `cargo audit` was not part of this document's verification.
 
 ## Supported Versions
 
-`0.2.1` (alpha) is the latest **published** release on PyPI (`memoire-engine`, `memoire-mcp`),
-crates.io (`memoire-engine`) and the Official MCP Registry (published 2026-12-18, tag `v0.2.1`);
-`0.2.2` is prepared **in this source tree and is not yet published**.
-`0.1.0`, `0.1.1`, `0.1.2` and `0.2.0` are superseded. Only `0.2.x` (currently `0.2.1` published,
-`0.2.2` unreleased) and the current tip of `main` receive fixes. Published versions
+`0.2.2` (alpha) is the latest **published** release on PyPI (`memoire-engine`, `memoire-mcp`),
+crates.io (`memoire-engine`) and the Official MCP Registry (published 2026-12-29, tag `v0.2.2`).
+`0.1.0`, `0.1.1`, `0.1.2`, `0.2.0` and `0.2.1` are superseded. Only `0.2.x` (currently `0.2.2`
+published) and the current tip of `main` receive fixes. Published versions
 are immutable and are not backported: a fix ships as a new version, and a fix made on `main` is
 not in a published release until such a version is released.
 
@@ -125,7 +124,7 @@ metadata (`trust_ema`, `reinforcement_count`, `failure_count`, `importance_base`
 `created_at`, `store_state`) is ignored. Restoring metadata requires an explicit opt-in
 (`ImportTrust::PreserveBounded`, Python `preserve_trust=True`, CLI `--preserve-trust`,
 or the HTTP server's admin-gated `preserve_trust`; MCP `memoire_import` always resets trust).
-In the `0.2.2` tree, `PreserveBounded` applies clamped metadata atomically at insert time via
+In `0.2.2`, `PreserveBounded` applies clamped metadata atomically at insert time via
 `ingest_with_source` (skipping `corroborate_shadow`), preserves `failure_count` and
 `"quarantined"` snapshot state, rejects `"active"` / `"trial"` snapshot claims (never elevating
 trust or bypassing admission gating), keeps `"rejected"` / `"quarantined"` rows in place,
@@ -176,7 +175,7 @@ maximum in-range counts, so use opt-in only for snapshots you exported yourself.
 - Python dependencies for source checkouts of the MCP server are pinned in
   `mcp-server/uv.lock` (`uv sync --locked`). The published `memoire-mcp` packages do not
   use that lockfile: `0.1.0` declares `mcp[cli]==1.27.1`, and `0.1.1` through `0.2.2`
-  declare `mcp[cli]>=1.30.0,<2` (`0.2.2` is unreleased in this source tree), and their other
+  declare `mcp[cli]>=1.30.0,<2`, and their other
   dependencies resolve at install time. Dependency advisories that affect a published artifact
   can only be addressed by publishing a new version.
 - November 2026 dependency remediation updated `mcp[cli]>=1.30.0,<2` and

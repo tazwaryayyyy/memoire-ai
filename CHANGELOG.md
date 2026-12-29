@@ -5,11 +5,9 @@ All notable changes to Memoire will be documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/).
 
-> **Release status:** `0.2.1` (alpha) is the latest **published** release (2026-12-18, tag
-> `v0.2.1`, commit `f0845fb`; see `docs/RELEASE.md`, Published Releases, for provenance).
-> `0.2.2` is prepared **in this source tree and is not yet published** to PyPI, crates.io, or
-> the Official MCP Registry. The `[0.2.2]` section covers changes since `v0.2.1` (`f0845fb..8d92a53`,
-> including this release-prep pass). The `[0.2.1]` section holds the entries that landed after the
+> **Release status:** `0.2.2` (alpha) is the latest **published** release (2026-12-29, tag
+> `v0.2.2`, commit `a2b10f9`; see `docs/RELEASE.md`, Published Releases, for provenance).
+> The `[0.2.2]` section covers changes since `v0.2.1` (`f0845fb..a2b10f9`). The `[0.2.1]` section holds the entries that landed after the
 > `v0.2.0` tag, `[0.2.0]` those after the `v0.1.2` tag, `[0.1.2]` those after the `v0.1.1` tag,
 > and `[0.1.1]` those after the `v0.1.0` tag (see README Known Limitation 5 for how the published
 > `0.1.0` artifacts differ from each other). The pre-publication milestones at the bottom
@@ -20,12 +18,11 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.2.2] — Unreleased
+## [0.2.2] — 2026-12-29
 
-Prepared in this source tree on top of `main` (`8d92a53`) covering changes since `v0.2.1`
-(`f0845fb..8d92a53`, including commits `7d6854f`, `e178f69`, `51a918f`, and this release-prep
-pass). **`0.2.2` is not yet published** to PyPI, crates.io, or the Official MCP Registry; `0.2.1`
-remains the latest published release.
+Everything below landed on `main` after the `v0.2.1` tag (`f0845fb`) and is in the published
+`0.2.2` (tag `v0.2.2`, commit `a2b10f9`; includes commits `7d6854f`, `e178f69`, `51a918f`, and
+the release-prep pass).
 
 ### Upgrade notes (behaviour changes)
 - **`memoire-mcp` requires `memoire-engine>=0.2.2,<0.3.0`** (was `>=0.2.1,<0.3.0`).
